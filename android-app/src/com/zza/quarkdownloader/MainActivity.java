@@ -128,10 +128,12 @@ public class MainActivity extends Activity {
         Button b = new Button(this);
         b.setText(text);
         b.setAllCaps(false);
+        b.setSingleLine(true);
+        b.setGravity(Gravity.CENTER);
         b.setTextSize(13);
-        b.setPadding(dp(12), dp(6), dp(12), dp(6));
-        b.setMinHeight(dp(36));
-        b.setMinimumHeight(dp(36));
+        b.setPadding(dp(12), dp(8), dp(12), dp(8));
+        b.setMinHeight(dp(40));
+        b.setMinimumHeight(dp(40));
         if (primary) {
             b.setTextColor(Color.WHITE);
             b.setBackground(roundBg(Color.parseColor("#2563EB"), 8, 0));
@@ -147,6 +149,8 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#F1F5F9"));
+        root.setFitsSystemWindows(true);
+        getWindow().setStatusBarColor(Color.parseColor("#1E40AF"));
 
         // 顶部 Header
         LinearLayout header = new LinearLayout(this);

@@ -31,6 +31,8 @@ public class LoginActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.WHITE);
+        root.setFitsSystemWindows(true);
+        getWindow().setStatusBarColor(Color.parseColor("#1D4ED8"));
 
         // 顶部工具栏
         LinearLayout bar = new LinearLayout(this);
@@ -41,22 +43,29 @@ public class LoginActivity extends Activity {
 
         Button btnCancel = new Button(this);
         btnCancel.setText("取消");
+        btnCancel.setAllCaps(false);
         btnCancel.setTextColor(Color.WHITE);
+        btnCancel.setGravity(Gravity.CENTER);
+        btnCancel.setPadding(24, 12, 24, 12);
         btnCancel.setBackgroundColor(Color.parseColor("#1E40AF"));
         btnCancel.setOnClickListener(v -> finish());
         bar.addView(btnCancel);
 
         tipText = new TextView(this);
-        tipText.setText("登录夸克网盘后点右侧抓Cookie");
+        tipText.setText("登录后点右侧抓取 Cookie");
         tipText.setTextColor(Color.WHITE);
         tipText.setTextSize(14);
-        tipText.setPadding(20, 0, 20, 0);
+        tipText.setGravity(Gravity.CENTER);
+        tipText.setPadding(16, 0, 16, 0);
         LinearLayout.LayoutParams lpTip = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         bar.addView(tipText, lpTip);
 
         Button btnGrab = new Button(this);
         btnGrab.setText("抓取 Cookie");
+        btnGrab.setAllCaps(false);
         btnGrab.setTextColor(Color.parseColor("#1D4ED8"));
+        btnGrab.setGravity(Gravity.CENTER);
+        btnGrab.setPadding(24, 12, 24, 12);
         btnGrab.setBackgroundColor(Color.WHITE);
         btnGrab.setOnClickListener(v -> captureCookie());
         bar.addView(btnGrab);
