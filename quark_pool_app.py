@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """zza夸克下载器 — 夸克账号池 + 分享解析 + 多账号分片下载（Tkinter GUI）"""
+import ctypes
 import json
 import os
 import random
@@ -17,10 +18,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext, filedialog
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import quark_api as api  # noqa: E402
+import quark_dl as dl_engine  # noqa: E402
+import qk_cdp  # noqa: E402
 
 APP_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "QuarkPoolDownloader")
 ACCOUNTS_FILE = os.path.join(APP_DIR, "accounts.json")
@@ -29,9 +32,12 @@ TASKS_DIR = os.path.join(APP_DIR, "tasks")
 DEFAULT_OUT = os.environ.get("QUARK_OUT_DIR") or (
     r"D:\夸克" if os.path.isdir("D:\\") else os.path.join(os.path.expanduser("~"), "Downloads", "夸克")
 )
-DOWNLOADER = os.path.join(HERE, "quark_dl.py")
-CDP_HELPER = os.path.join(HERE, "qk_cdp.mjs")
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+except Exception:
+    pass
 
 
 def find_edge():
@@ -142,7 +148,8 @@ class App(tk.Tk):
         self.dir_stack = []  # [(fid, name)]
         self.current_files = []
         self.file_by_iid = {}
-        self.dl_proc = None
+        self.dl_tracker = None
+        self.dl_active = False
         self.login_proc = None
         self.login_port = None
         self.login_dialog = None
@@ -151,7 +158,13 @@ class App(tk.Tk):
         self._last_dir_request = 0
 
         self.edge = find_edge()
-        self.node = find_node()
+
+        ico = os.path.join(HERE, "app.ico")
+        if os.path.isfile(ico):
+            try:
+                self.iconbitmap(ico)
+            except Exception:
+                pass
 
         self._build_ui()
         self._render_accounts()
@@ -159,9 +172,7 @@ class App(tk.Tk):
         self.log(f"数据目录：{APP_DIR}")
         self.log(f"默认输出：{DEFAULT_OUT}")
         if not self.edge:
-            self.log("警告：没找到 Edge，添加账号会失败")
-        if not self.node:
-            self.log("警告：没找到 Node.js，CDP Cookie 抓取会失败")
+            self.log("警告：没找到 Edge，添加账号将仅支持手动粘贴 Cookie")
 
     # ---------------- UI ----------------
     def _build_ui(self):
@@ -301,10 +312,7 @@ class App(tk.Tk):
 
     def add_login(self):
         if not self.edge:
-            messagebox.showerror("缺少 Edge", "没找到 Microsoft Edge")
-            return
-        if not self.node:
-            messagebox.showerror("缺少 Node.js", "没找到 node.exe，无法抓取 Cookie")
+            messagebox.showerror("缺少 Edge", "没找到 Microsoft Edge，请使用“手动粘贴 Cookie”")
             return
         if self.login_dialog is not None and self.login_dialog.winfo_exists():
             self.login_dialog.lift()
@@ -351,12 +359,9 @@ class App(tk.Tk):
         port, proc = self.login_port, self.login_proc
         self.login_port = None
         self.login_proc = None
-        if port and self.node:
+        if port:
             try:
-                subprocess.run(
-                    [self.node, CDP_HELPER, "close", str(port)],
-                    capture_output=True, timeout=10, creationflags=CREATE_NO_WINDOW,
-                )
+                qk_cdp.close_browser(port)
             except Exception:
                 pass
         if proc is not None:
@@ -389,17 +394,15 @@ class App(tk.Tk):
 
     def _capture_login_thread(self, port):
         try:
-            r = subprocess.run(
-                [self.node, CDP_HELPER, "cookies", str(port)],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=40, creationflags=CREATE_NO_WINDOW,
-            )
-            if r.returncode != 0:
-                raise RuntimeError(r.stderr.strip() or "CDP 抓取失败")
-            cookies = json.loads(r.stdout.strip() or "[]")
+            cookies = qk_cdp.get_quark_cookies(port)
             header = cookies_to_header(cookies)
             if "__pus" not in header or "__puus" not in header:
-                self.after(0, lambda: self.login_status.set("还没检测到完整登录（缺 __pus/__puus），登录完成后再点一次"))
+                def _retry_ui():
+                    if self.login_status is not None:
+                        self.login_status.set("还没检测到完整登录（缺 __pus/__puus），登录完成后再点一次")
+                    if self.login_capture_btn is not None and self.login_capture_btn.winfo_exists():
+                        self.login_capture_btn.configure(state="normal")
+                self.after(0, _retry_ui)
                 return
             info, header = api.account_info(header)
             nickname = info.get("nickname") or "未知账号"
@@ -425,7 +428,12 @@ class App(tk.Tk):
             self.after(0, self._render_accounts)
         except Exception as e:
             msg = str(e)
-            self.after(0, lambda: self.login_status.set(f"抓取失败：{msg}"))
+            def _err_ui():
+                if self.login_status is not None:
+                    self.login_status.set(f"抓取失败：{msg}")
+                if self.login_capture_btn is not None and self.login_capture_btn.winfo_exists():
+                    self.login_capture_btn.configure(state="normal")
+            self.after(0, _err_ui)
 
     def _close_login_dialog(self):
         if self.login_dialog is not None:
@@ -663,7 +671,7 @@ class App(tk.Tk):
 
     # ---------------- download ----------------
     def start_download(self):
-        if self.dl_proc is not None and self.dl_proc.poll() is None:
+        if self.dl_active:
             messagebox.showinfo("正在下载", "已有下载任务在跑")
             return
         if not self.share_state:
@@ -700,6 +708,8 @@ class App(tk.Tk):
         if os.path.exists(out_path):
             if not messagebox.askyesno("文件已存在", f"{out_path}\n已存在，继续会续传/覆盖，是否继续？"):
                 return
+        self.dl_active = True
+        self.dl_tracker = dl_engine._ProcTracker()
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
         self.progress_var.set(0.0)
@@ -812,83 +822,54 @@ class App(tk.Tk):
                 else:
                     self.log("测速没拿到有效数据，按原线路继续")
 
-            os.makedirs(TASKS_DIR, exist_ok=True)
-            lanes_path = os.path.join(TASKS_DIR, f"lanes_{int(time.time())}.json")
-            with open(lanes_path, "w", encoding="utf-8") as fp:
-                json.dump(lanes, fp, ensure_ascii=False, indent=1)
-
             total_conn = max(1, per * len(lanes))
-            cmd = [
-                sys.executable, "-u", DOWNLOADER, "--lanes", lanes_path,
-                "--out", out_path, "--connections", str(total_conn), "--chunk-mb", str(chunk),
-            ]
             self.log(f"启动下载：{len(lanes)} 个账号，共 {total_conn} 并发，{chunk:g} MiB/段 → {out_path}")
             self.set_status(f"下载中（{len(lanes)} 个账号）")
-            proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace", bufsize=1,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            self.dl_proc = proc
-            for line in proc.stdout:
-                line = line.rstrip("\r\n")
-                if not line:
-                    continue
-                self.log(line)
-                m = re.search(r"(\d+(?:\.\d+)?)%", line)
-                if m:
-                    pct = float(m.group(1))
-                    self.after(0, lambda v=pct: self.progress_var.set(v))
-                m2 = re.search(r"均速\s+([0-9.]+\s*[KMGT]?i?B/s)", line)
-                if m2:
-                    self.set_status(f"下载中  {m2.group(1)}")
-            code = proc.wait()
-            self.dl_proc = None
+
+            def on_progress(pct, spd_text):
+                self.after(0, lambda v=pct: self.progress_var.set(v))
+                self.set_status(f"下载中  {spd_text}")
+
             try:
-                os.remove(lanes_path)
-            except OSError:
-                pass
-            if code == 0:
-                self.progress_var.set(100.0)
+                dl_engine.run_download(
+                    lanes=lanes,
+                    out_path=out_path,
+                    connections=total_conn,
+                    chunk_mb=chunk,
+                    log_cb=self.log,
+                    progress_cb=on_progress,
+                    tracker=self.dl_tracker,
+                )
+                self.after(0, lambda: self.progress_var.set(100.0))
                 self.log(f"下载完成：{out_path}")
-            else:
-                self.log(f"下载进程结束，退出码 {code}")
-            self.after(0, lambda: self._finish(code == 0))
+                self.after(0, lambda: self._finish(True))
+            except dl_engine.DownloadCancelled:
+                self.log("下载已停止（已完成分片已保留，可随时续传）")
+                self.after(0, lambda: self._finish(False))
         except Exception as e:
-            self.log(f"下载线程异常：{e}")
-            self.dl_proc = None
+            self.log(f"下载失败：{e}")
             self.after(0, lambda: self._finish(False))
 
     def _finish(self, ok):
+        self.dl_active = False
+        self.dl_tracker = None
         self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
         self.set_status("完成" if ok else "已停止/失败")
 
     def stop_download(self):
-        proc = self.dl_proc
-        if proc is None or proc.poll() is not None:
+        tracker = self.dl_tracker
+        if not self.dl_active or tracker is None:
             return
         self.log("正在停止下载（含 curl 子进程）…")
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                capture_output=True, timeout=10, creationflags=CREATE_NO_WINDOW,
-            )
-        except Exception as e:
-            self.log(f"停止失败：{e}")
+        tracker.cancel_all()
 
     # ---------------- close ----------------
     def on_close(self):
-        if self.dl_proc is not None and self.dl_proc.poll() is None:
+        if self.dl_active and self.dl_tracker is not None:
             if not messagebox.askyesno("正在下载", "下载还没完成，确定退出？"):
                 return
-            try:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(self.dl_proc.pid)],
-                    capture_output=True, timeout=10, creationflags=CREATE_NO_WINDOW,
-                )
-            except Exception:
-                pass
+            self.dl_tracker.cancel_all()
         if self.login_proc is not None:
             self._close_login_browser()
         self.destroy()

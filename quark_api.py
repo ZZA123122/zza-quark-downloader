@@ -39,13 +39,20 @@ def _now():
 
 
 def parse_share_url(url, passcode=""):
-    u = urlsplit((url or "").strip())
+    text = (url or "").strip()
+    m_url = re.search(r"https?://[^\s<>\"'）】\]，。]+", text)
+    target = m_url.group(0) if m_url else text
+    u = urlsplit(target)
     m = re.search(r"/s/([A-Za-z0-9]+)", u.path or "")
     if not m:
         raise QuarkError("链接里找不到 /s/<分享ID>")
     pwd_id = m.group(1)
     q = parse_qs(u.query or "")
-    pwd = passcode.strip() or (q.get("pwd", [""])[0] or "")
+    pwd = (passcode or "").strip() or (q.get("pwd", [""])[0] or "")
+    if not pwd:
+        m_pwd = re.search(r"(?:提取码|密码|pwd)\s*[:：=]?\s*([A-Za-z0-9]{4,8})", text, re.IGNORECASE)
+        if m_pwd:
+            pwd = m_pwd.group(1)
     return pwd_id, pwd
 
 

@@ -4,30 +4,32 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
-.env
+dist/
+build/
 
-# Node
-node_modules/
+# .NET / Windows
+windows-app/bin/
+windows-app/obj/
+*.user
+*.suo
 
-# Local runtime data (NEVER commit these)
+# Android & Signing Secrets
+android-app/build/
+*.keystore
+*.jks
+*.idsig
+*.apk
+*.exe
+release/
+
+# Local credentials, profiles & runtime data
 accounts.json
+lanes*.json
 profiles/
 tasks/
-lanes*.json
-*.log
 *.part*
-*.tmp
 *.merging
-
-# Downloaded media
-*.dmg
-*.iso
-*.zip
-*.7z
-*.rar
-*.mp4
-
-# OS
+*.tmp
+*.log
 .DS_Store
 Thumbs.db
-desktop.ini
