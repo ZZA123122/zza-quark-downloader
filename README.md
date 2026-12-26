@@ -1,98 +1,138 @@
-# zza夸克下载器 · 夸克多账号高速下载器（Windows EXE + Android APK + Python）
+# zza夸克下载器 · 夸克多账号高速下载器（电脑 EXE + 手机 APK）
 
-> 跨端夸克多账号并发下载工具：把你自己的多个夸克网盘账号放进账号池，解析同一个分享链接，为每个账号申请**桌面端加速令牌**并获取独立高速直链，经过 1 MiB 线路测速剔除慢线路后，按分片并发下载、断点续传并自动校验合并。
+> 把你自己的多个夸克网盘账号放进“账号池”，软件会自动为每个账号申请**加速令牌**拿独立高速直链，先测速踢掉慢号，再多线程分片并发下载、支持断点续传、下完自动合并成完整文件。**免费、开源、无广告、数据纯本地。**
 
-![Windows](https://img.shields.io/badge/Windows-Native%20EXE%20(.NET%2010)-0078D4) ![Android](https://img.shields.io/badge/Android-7.0%2B%20Native%20APK-3DDC84) ![Python](https://img.shields.io/badge/Python-3.10%2B%20(Zero%20Node.js)-3776AB) ![License](https://img.shields.io/badge/License-MIT-green)
+![Windows](https://img.shields.io/badge/Windows-单文件%20EXE-0078D4) ![Android](https://img.shields.io/badge/Android-7.0%2B%20原生%20APK-3DDC84) ![License](https://img.shields.io/badge/License-MIT-green)
 
-## ✨ 三端特性一览
+---
 
-| 版本 | 形态 | 核心亮点 |
-| --- | --- | --- |
-| **Windows 原生版** (`windows-app/`) | 单文件 `.exe`（约 270 KB） | 原生 `.NET 10` WinForms，**免 Python / 免 Node.js**，内置 `ClientWebSocket` 直连 Edge CDP 抓 HttpOnly Cookie，高 DPI 适配，通过系统 `curl.exe` 走 Schannel 抗 TLS 风控，无黑窗 |
-| **Android 手机版** (`android-app/`) | 原生 `.apk`（约 45 KB） | 零第三方依赖，支持 Android 7.0+；**内置 WebView 一键登录抓完整 Cookie**（每次自动清状态不串号），支持整段夸克分享口令粘贴、前台服务保活、合并后自动保存至 `Download/QuarkDownloader/` |
-| **Python 桌面版** (根目录) | Tkinter GUI + CLI | 纯 Python CDP 客户端 (`qk_cdp.py`) 彻底移除 Node.js 依赖，支持直接双击 `start.cmd` 运行或命令行调用 `quark_dl.py` |
+## 📖 超详细保姆级使用教程（有手就会）
 
-## 🧠 核心原理
+### 💻 一、Windows 电脑版怎么用？（推荐）
 
-```mermaid
-flowchart TD
-    A[添加账号<br/>Win: 独立 Edge CDP / Android: 内置 WebView] --> B[(accounts.json<br/>本地 Cookie 按 __uid 去重)]
-    B --> C[解析分享<br/>sharepage/token + detail]
-    C --> D[逐账号申请加速令牌<br/>acquire_dl_token]
-    D --> E[逐账号免转存取直链<br/>file/download]
-    E --> F[线路 1 MiB 测速<br/>剔除 < 50 KiB/s 慢线路]
-    F --> G[多线程 Range 分片并发<br/>失败切线 + 指数退避 + 断点续传]
-    G --> H[按序合并 + 字节校验]
-    H --> I[最终文件]
-```
+#### 第 0 步：下载并打开软件
+1. 点本页面右侧的 **Releases**，下载 `zza夸克下载器.exe` 到桌面（或任意文件夹），**双击直接打开**。
+2. 如果 Windows 弹出蓝色提示“Windows 已保护你的电脑”：点 **更多信息** → **仍要运行**（开源小工具没买商业签名，属于正常现象）。
+3. 如果弹窗提示缺少 `.NET 10 Desktop Runtime`：点弹窗里的 **是**（或去 [微软官网下载 .NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/download/dotnet/10.0)），一路下一步装完（30 秒），再双击打开即可。
 
-## 🚀 快速构建
+> **免 Python、免 Node.js**：电脑版 `.exe` 只需要你电脑上有系统自带的 Microsoft Edge 浏览器即可！
 
-### 1. 构建 Windows 独立 `.exe`
+---
 
-需要安装 [.NET 10 SDK](https://dotnet.microsoft.com/)：
+#### 第 1 步：添加你的夸克账号（账号越多越快）
+> 哪怕只有 **1 个**普通账号也能用加速令牌提速；如果你有 **2～4 个**号（自己手机号、微信/支付宝注册的号、家人朋友的号），全加进去速度可以叠加！
 
-```powershell
-.\scripts\build_windows.ps1
-```
+1. 点击软件里蓝色的 **【添加账号（Edge 登录）】** 按钮。
+2. 电脑会自动弹出一个**全新的 Edge 浏览器窗口**，并打开夸克网盘登录页。
+3. 在弹出的 Edge 里用手机夸克扫码，或用手机号验证码登录你的夸克账号。
+4. 等网页跳转到**夸克网盘主页**（能看到你的网盘文件列表）后，回到下载器的小弹窗，点击 **【我已登录，抓取 Cookie】**。
+5. 看到上方账号池表格里出现你的昵称，且状态变成 **✅ 可用**，那个 Edge 窗口会自动关闭——**第 1 个号就加好了！**
+6. **想加第 2 个、第 3 个号？** 直接再点一次 **【添加账号（Edge 登录）】**，重复上面步骤就行！（每个号都会用独立环境登录，绝不会串号；同一个号重复添加会自动更新覆盖，不会重复。）
 
-产物输出到 `release\windows\zza夸克下载器.exe`（与 Python 版共用 `%LOCALAPPDATA%\QuarkPoolDownloader\accounts.json`）。
+---
 
-### 2. 构建 Android 原生 `.apk`
+#### 第 2 步：粘贴分享链接，选择要下载的文件
+1. 复制别人发你的夸克网盘链接——**整段带文字、带提取码的口令直接全选复制就行**，软件会自动把链接和提取码抠出来！
+   - 例如直接粘贴：`我用夸克网盘分享了「电影.mkv」，链接：https://pan.quark.cn/s/xxxx 提取码：abcd`
+2. 粘贴到 **② 分享链接** 的输入框里，点击右侧蓝色的 **【解析分享】**。
+3. 下方文件列表就会显示里面的内容：
+   - 看到 **📁 文件夹**：**鼠标双击**进入下一层（点右上角 **【返回上一级】** 可以退回）。
+   - 看到 **📄 文件**：**鼠标单击选中**它（下面蓝色字会显示 `已选文件：📄 xxx`）。
 
-需要安装 JDK 11+ 与 Android SDK（`build-tools` + `platforms`），无需 Gradle 联网下载依赖：
+---
 
-```powershell
-.\scripts\build_android.ps1
-```
+#### 第 3 步：一键开始高速下载！
+1. **保存到**：默认保存在 `D:\夸克`（没有 D 盘则存在 `下载\夸克`），想换地方就点 **【选择目录】**。
+2. **参数设置（新手直接保持默认，不用动！）**：
+   - `每账号连接`：默认 **4**（最稳最快，不建议拉太高，太高容易被夸克限流超时）。
+   - `每段 MiB`：默认 **8**（断点续传靠这个值，中途暂停续传时千万别改它）。
+3. 点击蓝色的 **【开始高速下载】**！
+4. 看最下面的黑色 **④ 运行日志**，软件会自动按顺序干完所有活：
+   - 给每个账号申请加速令牌 → 取各自的高速直链
+   - 给每个账号做 **1 MiB 测速**，自动踢掉被限速的慢号
+   - 多账号分片并发下载，实时显示百分比和平均速度
+   - 全部 100% 下完后，**自动合并**成完整文件并清理临时分片！
+5. 看到状态变成 **下载完成**，点右上角 **【打开下载目录】**，文件就乖乖躺在里面了！
 
-产物输出到 `release\android\zza夸克下载器.apk`，可直接传到手机安装或 `adb install` 安装。
+> **如何暂停和断点续传？**
+> 下载中途随时可以点红色的 **【停止】**（或者直接关掉软件）。下次再打开软件，选同一个文件、保持同样的保存目录和每段 MiB，再点 **【开始高速下载】**，之前下好的分片会显示 `已存在` 直接秒跳过，从上次停的地方接着下！
 
-### 3. 运行 Python 版
+---
 
-```powershell
-pip install -r requirements.txt
-python quark_pool_app.py
-```
+### 📱 二、Android 手机版怎么用？
 
-（现已内置纯 Python `qk_cdp.py`，不再依赖 Node.js。）
+#### 第 0 步：安装 APK
+1. 从 **Releases** 下载 `zza夸克下载器.apk` 到安卓手机（支持 Android 7.0 及以上）。
+2. 点击安装包安装（如果手机提示“未知来源应用风险”，点“继续安装 / 允许来自此来源的应用”）。
+3. 首次打开会询问通知权限，点 **允许**（用于在通知栏显示后台下载进度，防止锁屏断流）。
 
-## 🗂️ 项目结构
+#### 第 1 步：添加夸克账号
+1. 点击蓝色按钮 **【内置登录添加】**，App 会自动打开内置浏览器进入夸克登录页。
+2. 登录你的夸克账号，等页面进入网盘主页后，点右上角白色的 **【抓取 Cookie】**。
+3. 看到账号池出现你的昵称和 **✅ 可用** 即成功！想加多个号，直接再点一次 **【内置登录添加】**（每次都会自动清空上次状态，不会串号）。
+4. 长按账号列表里的某个账号可以移除它；你也可以点 **【粘贴 Cookie】** 直接粘贴电脑上抓好的 Cookie。
+
+#### 第 2 步：粘贴口令并选文件
+1. 把夸克分享文案（整段口令直接粘贴）粘进 **② 分享链接** 输入框，点 **【解析分享】**。
+2. 点 **📁 文件夹** 可以进入目录，点 **【上一级】** 返回。
+3. 点一下你想下的 **📄 文件**，那一行会高亮蓝框表示已选中。
+
+#### 第 3 步：开始下载 & 找到文件
+1. 参数保持默认即可（每号连接 `4`，每段 `4` MiB），点 **【开始高速下载】**。
+2. 下载时可以切回微信/抖音或锁屏，软件自带**前台服务保活**，通知栏会实时显示进度和速度。
+3. 提示 **下载完成** 后，打开手机自带的 **文件管理** → **内部存储** → **Download** → **QuarkDownloader** 文件夹，就能找到下好的完整文件！
+
+---
+
+## ❓ 新手常见问题（必看）
+
+**1. 别人用我发出去的软件，会不会看到我的夸克账号？**
+**绝对不会！** 你的账号 Cookie 只存在你自己电脑（`%LOCALAPPDATA%\QuarkPoolDownloader\accounts.json`）或手机本地，软件本身不包含任何账号数据，别人打开是空的。
+
+**2. 下载目录里多出一堆 `.part00000`、`.part00001`、`.tmp` 文件是什么？**
+那是正在下载的分片文件！**千万不要手动删，也不要自己强行打开它们**。等进度走到 100%，软件会自动把它们按顺序拼成一个完整文件，并自动把这些 `.part` 临时文件删干净。
+
+**3. 为什么日志里显示 `跳过 1 条慢线路`？**
+下载前软件会对每个号测 1 MiB 速度，如果某个号被夸克限速了（低于 50 KiB/s），软件会自动把它踢出本次任务，防止一个慢号拖慢整体速度，这是软件在帮你提速！
+
+**4. 提示 `412` 报错，或者账号变成 `❌ 已失效` 怎么办？**
+夸克登录态过期了。点一下 **【刷新状态】** 看看哪个号失效，重新点 **【添加账号】** 登录一遍那个号就会自动覆盖更新，然后重新点开始下载即可（已下完的分片不会白下，会自动续传）。
+
+**5. 能不能把“每账号连接数”直接拉满到 16？**
+**不建议！** 夸克对单个账号的并发连接数有软上限，开太大反而会互相抢通道导致排队超时。**最稳的提速办法：每号保持 4 连接，多加 2～3 个账号**。
+
+**6. 为什么我点“添加账号”没弹出 Edge？**
+电脑版一键登录依赖系统自带的 Microsoft Edge 浏览器。如果你电脑精简掉了 Edge，可以点旁边的 **【手动粘贴 Cookie】**，在任意浏览器登录 `pan.quark.cn` 后按 F12 复制 Request Headers 里的完整 `Cookie` 粘贴进去即可。
+
+---
+
+## 🛠️ 开发者自行编译
+
+仓库同时提供三端完整源码：
 
 ```text
 zza-quark-downloader/
 ├─ windows-app/              # Windows 原生 .NET 10 WinForms 源码（单文件 EXE）
-│  ├─ QuarkPoolDownloader.csproj
-│  ├─ QuarkApi.cs            # 夸克 API + 加速令牌
-│  ├─ CdpClient.cs           # 原生 ClientWebSocket CDP Cookie 抓取
-│  ├─ DownloadEngine.cs      # 多账号测速 + curl.exe Range 分片并发与合并
-│  ├─ MainForm.cs            # 高 DPI 原生桌面界面
-│  └─ Program.cs
-├─ android-app/              # Android 原生 Java/SDK 源码（零依赖 APK）
-│  ├─ AndroidManifest.xml
-│  ├─ res/mipmap-xxhdpi/ic_launcher.png
-│  └─ src/com/zza/quarkdownloader/
-│     ├─ MainActivity.java   # 卡片式主界面 + 多账号调度
-│     ├─ LoginActivity.java  # 内置 WebView 登录并抓取 HttpOnly Cookie
-│     ├─ QuarkApi.java       # 夸克 API + 加速令牌
-│     ├─ DownloadEngine.java # 多账号测速 + Range 分片并发 + MediaStore 导出
-│     └─ DownloadService.java# 前台服务通知栏进度 + WakeLock 保活
+├─ android-app/              # Android 原生 Java/SDK 源码（零第三方依赖 APK）
 ├─ scripts/
 │  ├─ build_windows.ps1      # 一键编译 Windows EXE
-│  └─ build_android.ps1      # 一键编译并签名 Android APK
-├─ quark_pool_app.py         # Python Tkinter 桌面版主程序
-├─ quark_api.py              # Python 夸克 API 模块
-├─ quark_dl.py               # Python 多线路下载引擎（支持模块调用与 CLI）
-├─ qk_cdp.py                 # 纯 Python 标准库 CDP 客户端（替代 Node.js）
-├─ app.ico                   # 应用图标
-├─ requirements.txt
-└─ LICENSE
+│  └─ build_android.ps1      # 一键离线编译并签名 Android APK
+├─ quark_pool_app.py         # Python Tkinter 桌面版（已去除 Node.js 依赖）
+├─ quark_api.py              # Python 夸克 API + 加速令牌模块
+├─ quark_dl.py               # Python 多线路下载引擎（支持模块与 CLI）
+└─ qk_cdp.py                 # 纯 Python 标准库 CDP 抓 Cookie 客户端
 ```
 
-## 🔒 隐私与声明
+- **编译 Windows EXE**（需 .NET 10 SDK）：`.\scripts\build_windows.ps1`
+- **编译 Android APK**（需 JDK 11+ & Android SDK，零联网依赖）：`.\scripts\build_android.ps1`
+- **直接跑 Python 版**：`pip install -r requirements.txt && python quark_pool_app.py`
 
-- 所有 Cookie 与账号数据仅保存在用户本机，不向除夸克官方接口外的任何第三方发送数据。
-- 仅限用于**你自己的账号**和你有权访问的文件。本项目与夸克官方无关，接口机制可能随时变更。
+---
+
+## 🔒 隐私与免责声明
+
+- 所有 Cookie 与配置仅保存在本机，除夸克官方接口外不向任何第三方服务器发送任何数据。
+- 仅限用于**你自己的账号**和你有权下载的文件。本项目为开源学习工具，与夸克官方无关；接口与加速机制可能随官方策略调整而变化。
 
 ## 📄 License
 
