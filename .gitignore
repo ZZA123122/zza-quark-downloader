@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# Node
+node_modules/
+
+# Local runtime data (NEVER commit these)
+accounts.json
+profiles/
+tasks/
+lanes*.json
+*.log
+*.part*
+*.tmp
+*.merging
+
+# Downloaded media
+*.dmg
+*.iso
+*.zip
+*.7z
+*.rar
+*.mp4
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
