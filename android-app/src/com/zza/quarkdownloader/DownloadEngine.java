@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Random;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -39,22 +40,52 @@ public class DownloadEngine {
         public String referer = "https://pan.quark.cn/";
     }
 
+    public static class TaskItem {
+        public final String id = UUID.randomUUID().toString().substring(0, 8);
+        public String pwdId;
+        public String passcode;
+        public String pdirFid;
+        public String fid;
+        public String fileName;
+        public String relativeDir; // e.g. "" or "合集/子目录"
+        public long totalBytes;
+        public volatile long downloadedBytes;
+        public volatile double speedBps;
+        public volatile String status = "排队中";
+        public volatile String errorMsg = "";
+
+        public String displayPath() {
+            return (relativeDir == null || relativeDir.isEmpty()) ? fileName : (relativeDir + "/" + fileName);
+        }
+
+        public boolean isCompleted() {
+            return "✅ 完成".equals(status);
+        }
+    }
+
+    public static class ExpandResult {
+        public final List<TaskItem> items;
+        public final String cookie;
+        public ExpandResult(List<TaskItem> items, String cookie) {
+            this.items = items;
+            this.cookie = cookie;
+        }
+    }
+
     public static class MeasureResult {
         public final Lane lane;
         public final int code;
         public final long size;
         public final double speed;
         public MeasureResult(Lane lane, int code, long size, double speed) {
-            this.lane = lane;
-            this.code = code;
-            this.size = size;
-            this.speed = speed;
+            this.lane = lane; this.code = code; this.size = size; this.speed = speed;
         }
     }
 
-    public interface Callback {
+    public interface TaskCallback {
         void onLog(String msg);
-        void onProgress(double pct, String speedText);
+        void onTaskUpdate(TaskItem item);
+        void onLiveBytes(long deltaBytes);
     }
 
     public static class CancelledException extends Exception {
@@ -62,23 +93,56 @@ public class DownloadEngine {
     }
 
     public static String human(double n) {
+        if (n < 0) n = 0;
         String[] u = {"B", "KiB", "MiB", "GiB", "TiB"};
         int i = 0;
-        while (n >= 1024.0 && i < u.length - 1) {
-            n /= 1024.0;
-            i++;
-        }
+        while (n >= 1024.0 && i < u.length - 1) { n /= 1024.0; i++; }
         return i == 0 ? String.format(Locale.US, "%d B", (long) n) : String.format(Locale.US, "%.1f %s", n, u[i]);
     }
 
     public static String sanitizeName(String name) {
-        if (name == null) return "quark_download.bin";
+        if (name == null) return "unnamed";
         String n = name.replace('\\', '/');
         int idx = n.lastIndexOf('/');
         if (idx >= 0) n = n.substring(idx + 1);
         n = n.replaceAll("[<>:\"/\\\\|?*\\x00-\\x1f]", "_").trim();
         while (n.endsWith(".")) n = n.substring(0, n.length() - 1).trim();
-        return n.isEmpty() ? "quark_download.bin" : n;
+        return n.isEmpty() ? "unnamed" : n;
+    }
+
+    /** 递归展开选中的文件与文件夹，保留相对目录层级。 */
+    public static ExpandResult expandSelection(
+            String cookie, String pwdId, String passcode, String stoken, String currentPdirFid,
+            List<QuarkApi.ShareFile> selected, TaskCallback cb) throws Exception {
+        List<TaskItem> out = new ArrayList<>();
+        String[] ckHolder = {cookie};
+        walk(ckHolder, pwdId, passcode, stoken, currentPdirFid, "", selected, out, cb);
+        return new ExpandResult(out, ckHolder[0]);
+    }
+
+    private static void walk(
+            String[] ckHolder, String pwdId, String passcode, String stoken, String parentFid,
+            String relDir, List<QuarkApi.ShareFile> items, List<TaskItem> out, TaskCallback cb) throws Exception {
+        for (QuarkApi.ShareFile f : items) {
+            String safe = sanitizeName(f.fileName);
+            if (f.isDir) {
+                String subDir = relDir.isEmpty() ? safe : (relDir + "/" + safe);
+                cb.onLog("[扫描目录] 📁 " + subDir);
+                QuarkApi.DetailResult dr = QuarkApi.shareDetail(ckHolder[0], pwdId, stoken, f.fid);
+                ckHolder[0] = dr.cookie;
+                walk(ckHolder, pwdId, passcode, stoken, f.fid, subDir, dr.files, out, cb);
+            } else {
+                TaskItem t = new TaskItem();
+                t.pwdId = pwdId;
+                t.passcode = passcode;
+                t.pdirFid = parentFid;
+                t.fid = f.fid;
+                t.fileName = safe;
+                t.relativeDir = relDir;
+                t.totalBytes = f.size;
+                out.add(t);
+            }
+        }
     }
 
     private static HttpURLConnection openRangeConn(Lane lane, String rangeHeader, int connectTimeout, int readTimeout) throws Exception {
@@ -142,7 +206,7 @@ public class DownloadEngine {
         }
     }
 
-    private static long probeLane(Lane lane, int retries, AtomicBoolean cancelled, Callback cb) throws Exception {
+    private static long probeLane(Lane lane, int retries, AtomicBoolean cancelled, TaskCallback cb) throws Exception {
         int lastCode = 0;
         Random rng = new Random();
         for (int attempt = 1; attempt <= retries; attempt++) {
@@ -161,8 +225,7 @@ public class DownloadEngine {
                     throw new Exception("返回 206 但缺 Content-Range");
                 }
                 if (code == 412 || code == 403 || code == 429 || code >= 500 || code == 0) {
-                    double wait = Math.min(25.0, Math.pow(1.6, attempt - 1) * (1.0 + rng.nextDouble() * 0.5));
-                    cb.onLog(String.format(Locale.US, "[probe] %s HTTP %d（第 %d/%d 次），%.1fs 后重试", lane.name, code, attempt, retries, wait));
+                    double wait = Math.min(20.0, Math.pow(1.6, attempt - 1) * (1.0 + rng.nextDouble() * 0.5));
                     sleepCheck(wait, cancelled);
                     continue;
                 }
@@ -171,33 +234,24 @@ public class DownloadEngine {
                 throw ce;
             } catch (Exception e) {
                 if (attempt >= retries) throw e;
-                double wait = Math.min(25.0, Math.pow(1.6, attempt - 1) * (1.0 + rng.nextDouble() * 0.5));
-                cb.onLog(String.format(Locale.US, "[probe] %s 异常：%s（第 %d/%d 次），%.1fs 后重试", lane.name, e.getMessage(), attempt, retries, wait));
+                double wait = Math.min(20.0, Math.pow(1.6, attempt - 1) * (1.0 + rng.nextDouble() * 0.5));
                 sleepCheck(wait, cancelled);
             } finally {
                 if (conn != null) conn.disconnect();
             }
         }
-        throw new Exception("重试 " + retries + " 次仍失败（最后 HTTP " + lastCode + "）");
+        throw new Exception("探测失败（HTTP " + lastCode + "）");
     }
 
-    private static class ChunkDone {
-        final int idx;
-        final long bytes;
-        final double dt;
-        final boolean skipped;
-        ChunkDone(int idx, long bytes, double dt, boolean skipped) {
-            this.idx = idx; this.bytes = bytes; this.dt = dt; this.skipped = skipped;
-        }
-    }
-
-    private static ChunkDone fetchChunk(
-            int idx, long start, long end, File workDir, String baseName,
-            List<Lane> lanes, int retries, AtomicBoolean cancelled) throws Exception {
-        File part = new File(workDir, String.format(Locale.US, "%s.part%05d", baseName, idx));
+    private static void fetchChunk(
+            int idx, long start, long end, File workDir, String partPrefix,
+            List<Lane> lanes, int retries, AtomicBoolean cancelled,
+            AtomicLong liveCounter, TaskCallback cb) throws Exception {
+        File part = new File(workDir, String.format(Locale.US, "%s.part%05d", partPrefix, idx));
         long expected = end - start + 1;
         if (part.isFile() && part.length() == expected) {
-            return new ChunkDone(idx, expected, 0.0, true);
+            liveCounter.addAndGet(expected);
+            return;
         }
         Random rng = new Random();
         String lastErr = "";
@@ -207,11 +261,10 @@ public class DownloadEngine {
             File tmp = new File(part.getAbsolutePath() + ".tmp");
             if (tmp.exists()) tmp.delete();
             HttpURLConnection conn = null;
-            long t0 = System.nanoTime();
+            long written = 0;
             try {
                 conn = openRangeConn(lane, "bytes=" + start + "-" + end, 15000, 60000);
                 int code = conn.getResponseCode();
-                long written = 0;
                 if (code == 206) {
                     byte[] buf = new byte[65536];
                     try (InputStream is = conn.getInputStream();
@@ -221,79 +274,79 @@ public class DownloadEngine {
                             if (cancelled.get()) throw new CancelledException();
                             fos.write(buf, 0, r);
                             written += r;
+                            liveCounter.addAndGet(r);
+                            cb.onLiveBytes(r);
                         }
                     }
                 }
-                double dt = Math.max(0.001, (System.nanoTime() - t0) / 1e9);
                 boolean ok = code == 206 && tmp.isFile() && written == expected && tmp.length() == expected;
                 if (ok && expected <= 16384) {
                     byte[] head = new byte[(int) expected];
-                    try (FileInputStream fis = new FileInputStream(tmp)) {
-                        fis.read(head);
-                    }
+                    try (FileInputStream fis = new FileInputStream(tmp)) { fis.read(head); }
                     String s = new String(head, StandardCharsets.UTF_8).toLowerCase(Locale.US);
-                    if (s.contains("<!doctype") || s.contains("412 precondition") || s.contains("<html")) {
-                        ok = false;
-                    }
+                    if (s.contains("<!doctype") || s.contains("412 precondition") || s.contains("<html")) ok = false;
                 }
                 if (ok) {
-                    if (!tmp.renameTo(part)) {
-                        part.delete();
-                        tmp.renameTo(part);
-                    }
-                    return new ChunkDone(idx, expected, dt, false);
+                    if (!tmp.renameTo(part)) { part.delete(); tmp.renameTo(part); }
+                    return;
                 }
-                lastErr = lane.name + " HTTP " + code + "，" + written + " 字节（期望 " + expected + "）";
+                if (written > 0) liveCounter.addAndGet(-written);
+                lastErr = lane.name + " HTTP " + code + "，" + written + "/" + expected;
             } catch (CancelledException ce) {
                 tmp.delete();
                 throw ce;
             } catch (Exception e) {
-                lastErr = lane.name + " 异常：" + e.getMessage();
+                if (written > 0) liveCounter.addAndGet(-written);
+                lastErr = lane.name + "：" + e.getMessage();
             } finally {
                 if (conn != null) conn.disconnect();
             }
             if (tmp.exists()) tmp.delete();
             if (attempt < retries) {
-                double wait = Math.min(45.0, Math.pow(1.6, attempt - 1) * (1.0 + rng.nextDouble() * 0.5));
+                double wait = Math.min(35.0, Math.pow(1.6, attempt - 1) * (1.0 + rng.nextDouble() * 0.5));
                 sleepCheck(wait, cancelled);
             }
         }
-        throw new Exception("分段 " + idx + " 重试 " + retries + " 次仍失败：" + lastErr);
+        throw new Exception("分段 " + idx + " 失败：" + lastErr);
     }
 
-    public static String run(
+    public static String downloadFile(
             Context ctx,
+            TaskItem task,
             List<Lane> lanes,
-            String fileName,
             int connections,
             double chunkMb,
             AtomicBoolean cancelled,
-            Callback cb) throws Exception {
+            TaskCallback cb) throws Exception {
 
         List<Lane> valid = new ArrayList<>();
         Set<Long> totals = new HashSet<>();
-        int probeRetries = lanes.size() > 1 ? 4 : 6;
+        int probeRetries = lanes.size() > 1 ? 3 : 5;
         for (Lane lane : lanes) {
             if (cancelled.get()) throw new CancelledException();
             try {
                 long sz = probeLane(lane, probeRetries, cancelled, cb);
                 valid.add(lane);
                 totals.add(sz);
-                cb.onLog("[probe] " + lane.name + ": 206 OK，文件大小 " + human(sz));
             } catch (CancelledException ce) {
                 throw ce;
             } catch (Exception e) {
-                cb.onLog("[probe] " + lane.name + ": 不可用 — " + e.getMessage());
+                cb.onLog("[probe] " + task.fileName + "/" + lane.name + ": " + e.getMessage());
             }
         }
-        if (valid.isEmpty()) throw new Exception("所有线路均不可用（412/403），请重新登录账号后再试");
-        if (totals.size() > 1) throw new Exception("各线路文件大小不一致，停止下载");
+        if (valid.isEmpty()) throw new Exception("所有线路不可用（412/403）");
+        if (totals.size() > 1) throw new Exception("各线路文件大小不一致");
         long total = totals.iterator().next();
-        if (total <= 0) throw new Exception("文件大小为 0");
+        task.totalBytes = total;
+        if (total <= 0) {
+            task.status = "✅ 完成";
+            cb.onTaskUpdate(task);
+            return task.displayPath();
+        }
 
-        String safeName = sanitizeName(fileName);
         File workDir = new File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "parts");
         if (!workDir.exists()) workDir.mkdirs();
+        String partPrefix = task.fid + "_" + sanitizeName(task.fileName);
 
         long chunk = Math.max(1024 * 1024L, (long) (chunkMb * 1024.0 * 1024.0));
         List<long[]> ranges = new ArrayList<>();
@@ -301,75 +354,94 @@ public class DownloadEngine {
             ranges.add(new long[]{s, Math.min(s + chunk, total) - 1});
         }
         int n = ranges.size();
-        cb.onLog(String.format(Locale.US, "[dl] 目标 %s，%d 段 × %.1f MiB，%d 并发，%d 路账号",
-                human(total), n, chunkMb, connections, valid.size()));
+        int fileConns = Math.min(Math.max(1, connections), n);
 
-        long t0 = System.nanoTime();
-        AtomicLong done = new AtomicLong(0);
-        ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, connections));
-        List<Future<ChunkDone>> futs = new ArrayList<>();
+        task.status = "下载中";
+        cb.onTaskUpdate(task);
+
+        AtomicLong liveBytes = new AtomicLong(0);
+        AtomicBoolean doneFlag = new AtomicBoolean(false);
+        // 350ms 实时瞬时速度刷新线程
+        Thread monitor = new Thread(() -> {
+            long prev = 0;
+            long prevTs = System.nanoTime();
+            while (!doneFlag.get() && !cancelled.get()) {
+                try { Thread.sleep(350); } catch (InterruptedException ignored) { break; }
+                long cur = Math.min(total, liveBytes.get());
+                long nowTs = System.nanoTime();
+                double dt = Math.max(0.1, (nowTs - prevTs) / 1e9);
+                double inst = Math.max(0, cur - prev) / dt;
+                prev = cur;
+                prevTs = nowTs;
+                task.downloadedBytes = cur;
+                task.speedBps = task.speedBps <= 0 ? inst : (task.speedBps * 0.5 + inst * 0.5);
+                cb.onTaskUpdate(task);
+            }
+        });
+        monitor.start();
+
+        ExecutorService pool = Executors.newFixedThreadPool(fileConns);
+        List<Future<Void>> futs = new ArrayList<>();
         try {
             for (int i = 0; i < n; i++) {
                 final int idx = i;
                 final long s = ranges.get(i)[0];
                 final long e = ranges.get(i)[1];
-                futs.add(pool.submit((Callable<ChunkDone>) () -> {
-                    ChunkDone res = fetchChunk(idx, s, e, workDir, safeName, valid, 6, cancelled);
-                    long cur = done.addAndGet(res.bytes);
-                    double el = Math.max(0.001, (System.nanoTime() - t0) / 1e9);
-                    double pct = cur * 100.0 / total;
-                    double avg = cur / el;
-                    String tag = res.skipped ? "已存在" : human(res.bytes / Math.max(0.001, res.dt)) + "/s";
-                    cb.onLog(String.format(Locale.US, "[dl] %d/%d 段 %.1f%%  均速 %s/s  本段 %s",
-                            res.idx + 1, n, pct, human(avg), tag));
-                    cb.onProgress(pct, human(avg) + "/s");
-                    return res;
+                futs.add(pool.submit((Callable<Void>) () -> {
+                    fetchChunk(idx, s, e, workDir, partPrefix, valid, 6, cancelled, liveBytes, cb);
+                    return null;
                 }));
             }
-            for (Future<ChunkDone> f : futs) {
-                f.get();
-            }
+            for (Future<Void> f : futs) f.get();
         } catch (Exception e) {
-            cancelled.set(true);
             pool.shutdownNow();
             Throwable cause = e.getCause() != null ? e.getCause() : e;
             if (cause instanceof CancelledException) throw (CancelledException) cause;
             throw new Exception(cause.getMessage(), cause);
         } finally {
+            doneFlag.set(true);
+            monitor.interrupt();
             pool.shutdownNow();
         }
 
         if (cancelled.get()) throw new CancelledException();
-        cb.onLog("[merge] 正在合并 " + n + " 个分片到系统 Download/QuarkDownloader …");
-        String savedDisplay = mergeToDownloads(ctx, workDir, safeName, n, total, cancelled);
+        task.status = "合并中";
+        task.speedBps = 0;
+        cb.onTaskUpdate(task);
 
+        String saved = mergeToDownloads(ctx, workDir, partPrefix, task.relativeDir, task.fileName, n, total, cancelled);
         for (int i = 0; i < n; i++) {
-            new File(workDir, String.format(Locale.US, "%s.part%05d", safeName, i)).delete();
+            new File(workDir, String.format(Locale.US, "%s.part%05d", partPrefix, i)).delete();
         }
-        double el = Math.max(0.001, (System.nanoTime() - t0) / 1e9);
-        cb.onLog(String.format(Locale.US, "[done] 已保存：%s（%s，用时 %.0fs，均速 %s/s）",
-                savedDisplay, human(total), el, human(total / el)));
-        cb.onProgress(100.0, "完成 " + human(total / el) + "/s");
-        return savedDisplay;
+        task.downloadedBytes = total;
+        task.speedBps = 0;
+        task.status = "✅ 完成";
+        cb.onTaskUpdate(task);
+        cb.onLog("[完成] " + saved + " (" + human(total) + ")");
+        return saved;
     }
 
     private static String mergeToDownloads(
-            Context ctx, File workDir, String safeName, int n, long expectedTotal, AtomicBoolean cancelled) throws Exception {
+            Context ctx, File workDir, String partPrefix, String relDir, String safeName,
+            int n, long expectedTotal, AtomicBoolean cancelled) throws Exception {
         byte[] buf = new byte[1024 * 1024];
         long written = 0;
+        String subPath = (relDir == null || relDir.isEmpty())
+                ? "QuarkDownloader"
+                : ("QuarkDownloader/" + relDir);
 
         if (Build.VERSION.SDK_INT >= 29) {
             ContentValues cv = new ContentValues();
             cv.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
-            cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/QuarkDownloader");
+            cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + subPath);
             cv.put(MediaStore.Downloads.IS_PENDING, 1);
             Uri uri = ctx.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
-            if (uri == null) throw new Exception("无法在系统 Download 目录创建文件");
+            if (uri == null) throw new Exception("无法在 Download/" + subPath + " 创建文件");
             try (OutputStream os = ctx.getContentResolver().openOutputStream(uri)) {
                 if (os == null) throw new Exception("无法打开输出流");
                 for (int i = 0; i < n; i++) {
                     if (cancelled.get()) throw new CancelledException();
-                    File part = new File(workDir, String.format(Locale.US, "%s.part%05d", safeName, i));
+                    File part = new File(workDir, String.format(Locale.US, "%s.part%05d", partPrefix, i));
                     try (FileInputStream fis = new FileInputStream(part)) {
                         int r;
                         while ((r = fis.read(buf)) != -1) {
@@ -389,16 +461,16 @@ public class DownloadEngine {
             ContentValues doneCv = new ContentValues();
             doneCv.put(MediaStore.Downloads.IS_PENDING, 0);
             ctx.getContentResolver().update(uri, doneCv, null, null);
-            return "Download/QuarkDownloader/" + safeName;
+            return "Download/" + subPath + "/" + safeName;
         } else {
-            File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "QuarkDownloader");
+            File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), subPath);
             if (!dir.exists()) dir.mkdirs();
             File tmp = new File(dir, safeName + ".merging");
             File out = new File(dir, safeName);
             try (FileOutputStream fos = new FileOutputStream(tmp)) {
                 for (int i = 0; i < n; i++) {
                     if (cancelled.get()) throw new CancelledException();
-                    File part = new File(workDir, String.format(Locale.US, "%s.part%05d", safeName, i));
+                    File part = new File(workDir, String.format(Locale.US, "%s.part%05d", partPrefix, i));
                     try (FileInputStream fis = new FileInputStream(part)) {
                         int r;
                         while ((r = fis.read(buf)) != -1) {
@@ -409,10 +481,7 @@ public class DownloadEngine {
                 }
             }
             if (written != expectedTotal) throw new Exception("合并校验失败：" + written + " != " + expectedTotal);
-            if (!tmp.renameTo(out)) {
-                out.delete();
-                tmp.renameTo(out);
-            }
+            if (!tmp.renameTo(out)) { out.delete(); tmp.renameTo(out); }
             return out.getAbsolutePath();
         }
     }

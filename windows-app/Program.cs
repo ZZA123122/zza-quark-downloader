@@ -7,6 +7,8 @@ static class Program
     {
         ApplicationConfiguration.Initialize();
         var form = new MainForm();
+        if (args.Contains("--tab=queue"))
+            form.SelectQueueTab();
         if (args.Contains("--selftest"))
         {
             var timer = new System.Windows.Forms.Timer { Interval = 700 };

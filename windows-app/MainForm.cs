@@ -1,8 +1,9 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 
 namespace QuarkPoolDownloader;
 
@@ -24,25 +25,49 @@ public class MainForm : Form
     private readonly List<(string fid, string name)> _dirStack = [];
     private List<ShareFileItem> _currentFiles = [];
 
-    private CancellationTokenSource? _dlCts;
+    // 多任务队列状态
+    private readonly object _queueLock = new();
+    private readonly List<DownloadTaskItem> _queue = [];
+    private readonly Dictionary<string, ListViewItem> _queueRowMap = [];
+    private CancellationTokenSource? _queueCts;
+    private bool _queueRunning = false;
+    private long _windowBytes = 0;
+    private double _globalSpeedBps = 0;
+    private readonly System.Windows.Forms.Timer _speedTimer;
+
     private Process? _loginProc;
     private int? _loginPort;
     private Form? _loginDlg;
 
-    // UI Controls
-    private Label _badgeLabel = null!;
+    // 顶部徽章
+    private Label _badgeAcc = null!;
+    private Label _badgeSpeed = null!;
+    private Label _badgeQueue = null!;
+
+    // Tab 控件
+    private TabControl _tabs = null!;
+    private TabPage _tabBrowse = null!;
+    private TabPage _tabQueue = null!;
+
+    // Tab 1: 账号池 & 分享浏览
     private ListView _accList = null!;
     private TextBox _urlBox = null!;
     private TextBox _pwdBox = null!;
     private Label _pathLabel = null!;
     private ListView _fileList = null!;
     private TextBox _outBox = null!;
+    private Label _selCountLabel = null!;
+    private Button _dlSelBtn = null!;
+    private Button _dlAllBtn = null!;
+
+    // Tab 2: 多任务队列
+    private NumericUpDown _parallelNum = null!;
     private NumericUpDown _connNum = null!;
     private NumericUpDown _chunkNum = null!;
-    private Label _selLabel = null!;
-    private Button _startBtn = null!;
-    private Button _stopBtn = null!;
-    private ProgressBar _progress = null!;
+    private Button _startQueueBtn = null!;
+    private Button _stopQueueBtn = null!;
+    private ListView _queueList = null!;
+    private ProgressBar _totalProgress = null!;
     private Label _statusLabel = null!;
     private TextBox _logBox = null!;
 
@@ -64,9 +89,9 @@ public class MainForm : Form
         _edgePath = FindEdge();
         _accounts = LoadAccounts();
 
-        Text = "zza夸克下载器 · 夸克多账号高速下载器";
-        Size = new Size(1060, 840);
-        MinimumSize = new Size(940, 740);
+        Text = "zza夸克下载器 v3.0 · 多任务多线程 + 文件夹递归下载";
+        Size = new Size(1120, 860);
+        MinimumSize = new Size(980, 760);
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Microsoft YaHei UI", 9.5f);
         BackColor = Color.FromArgb(241, 245, 249);
@@ -75,12 +100,29 @@ public class MainForm : Form
         BuildUi();
         RenderAccounts();
 
+        _speedTimer = new System.Windows.Forms.Timer { Interval = 500 };
+        _speedTimer.Tick += (_, _) => UpdateGlobalDashboard();
+        _speedTimer.Start();
+
         Log($"数据目录：{_appDir}");
-        Log($"默认输出：{_defaultOut}");
+        Log($"默认保存：{_defaultOut}");
+        Log("v3.0 就绪：支持勾选文件夹递归下载 + 多任务多账号多线程并行！");
         if (_edgePath == null)
             Log("提示：未找到 Microsoft Edge，可使用“手动粘贴 Cookie”添加账号");
 
         FormClosing += OnFormClosing;
+    }
+
+    public void SelectQueueTab() => _tabs.SelectedTab = _tabQueue;
+
+    private static void EnableDoubleBuffer(Control c)
+    {
+        try
+        {
+            typeof(Control).GetProperty("DoubleBuffered", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?.SetValue(c, true, null);
+        }
+        catch { }
     }
 
     private static string? FindEdge()
@@ -110,13 +152,6 @@ public class MainForm : Form
         throw new Exception("找不到可用端口");
     }
 
-    private static string SanitizeName(string name)
-    {
-        name = (name ?? "").Replace('\\', '/').Split('/').Last();
-        name = Regex.Replace(name, @"[<>:""/\\|?*\x00-\x1f]", "_").Trim(' ', '.');
-        return string.IsNullOrEmpty(name) ? "quark_download.bin" : name;
-    }
-
     private List<AccountRecord> LoadAccounts()
     {
         try
@@ -143,10 +178,10 @@ public class MainForm : Form
         File.Move(tmp, _accountsFile, true);
     }
 
-    private Button MakeBtn(string text, EventHandler onClick, bool primary = false, bool danger = false, int minWidth = 0, int height = 32)
+    private Button MakeBtn(string text, EventHandler onClick, string style = "default", int minWidth = 0, int height = 32)
     {
         var measured = TextRenderer.MeasureText(text, Font);
-        int width = Math.Max(minWidth, measured.Width + 26);
+        int width = Math.Max(minWidth, measured.Width + 24);
         var b = new Button
         {
             Text = text,
@@ -159,14 +194,21 @@ public class MainForm : Form
             UseCompatibleTextRendering = false,
             Cursor = Cursors.Hand
         };
-        if (primary)
+        if (style == "primary")
         {
             b.BackColor = Color.FromArgb(37, 99, 235);
             b.ForeColor = Color.White;
             b.FlatAppearance.BorderColor = Color.FromArgb(29, 78, 216);
             b.FlatAppearance.MouseOverBackColor = Color.FromArgb(29, 78, 216);
         }
-        else if (danger)
+        else if (style == "success")
+        {
+            b.BackColor = Color.FromArgb(22, 163, 74);
+            b.ForeColor = Color.White;
+            b.FlatAppearance.BorderColor = Color.FromArgb(21, 128, 61);
+            b.FlatAppearance.MouseOverBackColor = Color.FromArgb(21, 128, 61);
+        }
+        else if (style == "danger")
         {
             b.BackColor = Color.FromArgb(254, 242, 242);
             b.ForeColor = Color.FromArgb(185, 28, 28);
@@ -184,27 +226,35 @@ public class MainForm : Form
         return b;
     }
 
-    private static GroupBox MakeCard(string title)
+    private static GroupBox MakeCard(string title) => new()
     {
-        return new GroupBox
-        {
-            Text = title,
-            Dock = DockStyle.Fill,
-            BackColor = Color.White,
-            ForeColor = Color.FromArgb(15, 23, 42),
-            Padding = new Padding(12, 8, 12, 10),
-            Margin = new Padding(0, 0, 0, 8)
-        };
-    }
+        Text = title,
+        Dock = DockStyle.Fill,
+        BackColor = Color.White,
+        ForeColor = Color.FromArgb(15, 23, 42),
+        Padding = new Padding(12, 8, 12, 10),
+        Margin = new Padding(0, 0, 0, 8)
+    };
+
+    private static Label MakeBadge(string text, Color bg) => new()
+    {
+        Text = text,
+        Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold),
+        ForeColor = Color.White,
+        BackColor = bg,
+        AutoSize = true,
+        Padding = new Padding(10, 5, 10, 5),
+        Margin = new Padding(8, 5, 0, 0)
+    };
 
     private void BuildUi()
     {
-        // 顶部蓝色标题栏
+        // ==================== 顶部品牌仪表盘 ====================
         var header = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 56,
-            BackColor = Color.FromArgb(30, 64, 175),
+            Height = 58,
+            BackColor = Color.FromArgb(23, 37, 84),
             Padding = new Padding(16, 8, 16, 8),
             ColumnCount = 2,
             RowCount = 1
@@ -218,66 +268,80 @@ public class MainForm : Form
             Dock = DockStyle.Fill,
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
-            Padding = Padding.Empty,
             Margin = Padding.Empty
         };
-        var titleLbl = new Label
+        titleStack.Controls.Add(new Label
         {
-            Text = "zza夸克下载器",
-            Font = new Font("Microsoft YaHei UI", 13f, FontStyle.Bold),
+            Text = "zza夸克下载器 v3.0",
+            Font = new Font("Microsoft YaHei UI", 13.5f, FontStyle.Bold),
             ForeColor = Color.White,
             AutoSize = true,
-            Margin = new Padding(0, 4, 14, 0)
-        };
-        var subLbl = new Label
+            Margin = new Padding(0, 5, 14, 0)
+        });
+        titleStack.Controls.Add(new Label
         {
-            Text = "多账号加速令牌 · 1 MiB 线路测速 · 分片并发续传",
+            Text = "多任务并行 · 多账号多线程分片 · 文件夹递归下载",
             Font = new Font("Microsoft YaHei UI", 9f),
-            ForeColor = Color.FromArgb(219, 234, 254),
+            ForeColor = Color.FromArgb(191, 219, 254),
             AutoSize = true,
-            Margin = new Padding(0, 10, 0, 0)
-        };
-        titleStack.Controls.Add(titleLbl);
-        titleStack.Controls.Add(subLbl);
+            Margin = new Padding(0, 11, 0, 0)
+        });
         header.Controls.Add(titleStack, 0, 0);
 
-        _badgeLabel = new Label
+        var badges = new FlowLayoutPanel
         {
-            Text = "账号池：0 可用",
-            Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold),
-            ForeColor = Color.White,
-            BackColor = Color.FromArgb(29, 78, 216),
             AutoSize = true,
-            Padding = new Padding(10, 5, 10, 5),
-            Anchor = AnchorStyles.Right,
-            Margin = new Padding(0, 4, 0, 0)
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = Padding.Empty,
+            Anchor = AnchorStyles.Right
         };
-        header.Controls.Add(_badgeLabel, 1, 0);
+        _badgeSpeed = MakeBadge("总速度：0.0 B/s", Color.FromArgb(22, 163, 74));
+        _badgeQueue = MakeBadge("队列：0/0", Color.FromArgb(217, 119, 6));
+        _badgeAcc = MakeBadge("账号：0/0 可用", Color.FromArgb(37, 99, 235));
+        badges.Controls.AddRange([_badgeSpeed, _badgeQueue, _badgeAcc]);
+        header.Controls.Add(badges, 1, 0);
 
-        // 主内容区
-        var root = new TableLayoutPanel
+        // ==================== 主 TabControl ====================
+        _tabs = new TabControl
         {
             Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            RowCount = 4,
-            Padding = new Padding(12, 10, 12, 10),
-            BackColor = Color.FromArgb(241, 245, 249)
+            Padding = new Point(14, 6),
+            Font = new Font("Microsoft YaHei UI", 9.5f)
         };
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 200));   // ① 账号池
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 56));     // ② 分享链接
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 168));   // ③ 下载控制
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 44));     // ④ 运行日志
+        _tabBrowse = new TabPage("📁 账号池 & 分享浏览") { BackColor = Color.FromArgb(241, 245, 249), Padding = new Padding(10) };
+        _tabQueue = new TabPage("⚡ 下载任务队列 (0)") { BackColor = Color.FromArgb(241, 245, 249), Padding = new Padding(10) };
+        _tabs.TabPages.Add(_tabBrowse);
+        _tabs.TabPages.Add(_tabQueue);
 
-        Controls.Add(root);
+        BuildBrowseTab();
+        BuildQueueTab();
+
+        Controls.Add(_tabs);
         Controls.Add(header);
 
-        // ==================== ① 账号池 ====================
-        var grpAcc = MakeCard("① 账号池 — 登录多个夸克账号叠加并发");
+        Shown += (_, _) =>
+        {
+            FitListViewColumns(_accList, [150, 190]);
+            FitListViewColumns(_fileList, [130, 100]);
+            FitListViewColumns(_queueList, [110, 95, 115, 110]);
+        };
+    }
+
+    private void BuildBrowseTab()
+    {
+        var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 200));   // 账号池
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));    // 分享浏览
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 96));    // 底部下载操作栏
+
+        // ① 账号池
+        var grpAcc = MakeCard("① 账号池 — 登录多个夸克账号叠加并发（10+ MiB/s）");
         var accLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
         accLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         accLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        accLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        accLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
 
         _accList = new ListView
         {
@@ -286,12 +350,13 @@ public class MainForm : Form
             FullRowSelect = true,
             GridLines = true,
             BorderStyle = BorderStyle.FixedSingle,
-            Margin = new Padding(0, 0, 0, 8)
+            Margin = new Padding(0, 0, 0, 6)
         };
-        _accList.Columns.Add("账号昵称", 460);
-        _accList.Columns.Add("状态", 160);
-        _accList.Columns.Add("更新时间", 200);
-        _accList.Resize += (_, _) => FitListViewColumns(_accList, [160, 200]);
+        EnableDoubleBuffer(_accList);
+        _accList.Columns.Add("账号昵称", 500);
+        _accList.Columns.Add("状态", 150);
+        _accList.Columns.Add("更新时间", 190);
+        _accList.Resize += (_, _) => FitListViewColumns(_accList, [150, 190]);
         accLayout.Controls.Add(_accList, 0, 0);
 
         var accBar = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
@@ -299,31 +364,23 @@ public class MainForm : Form
         accBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         accBar.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-        var accLeftBtns = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
-            Margin = Padding.Empty,
-            Padding = new Padding(0, 2, 0, 0)
-        };
-        accLeftBtns.Controls.Add(MakeBtn("添加账号（Edge 登录）", (_, _) => AddLogin(), primary: true));
-        accLeftBtns.Controls.Add(MakeBtn("手动粘贴 Cookie", (_, _) => AddManual()));
-        accLeftBtns.Controls.Add(MakeBtn("刷新状态", async (_, _) => await RefreshAccountsAsync()));
-        accLeftBtns.Controls.Add(MakeBtn("删除所选", (_, _) => DeleteSelected(), danger: true));
-        accBar.Controls.Add(accLeftBtns, 0, 0);
+        var leftBtns = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty, Padding = new Padding(0, 2, 0, 0) };
+        leftBtns.Controls.Add(MakeBtn("添加账号（Edge 登录）", (_, _) => AddLogin(), "primary"));
+        leftBtns.Controls.Add(MakeBtn("手动粘贴 Cookie", (_, _) => AddManual()));
+        leftBtns.Controls.Add(MakeBtn("刷新状态", async (_, _) => await RefreshAccountsAsync()));
+        leftBtns.Controls.Add(MakeBtn("删除所选", (_, _) => DeleteSelected(), "danger"));
+        accBar.Controls.Add(leftBtns, 0, 0);
 
-        var btnOpenOut = MakeBtn("打开下载目录", (_, _) => OpenOutDir());
-        btnOpenOut.Margin = new Padding(8, 2, 0, 0);
-        btnOpenOut.Anchor = AnchorStyles.Right;
-        accBar.Controls.Add(btnOpenOut, 1, 0);
-
+        var openBtn = MakeBtn("打开下载目录", (_, _) => OpenOutDir());
+        openBtn.Margin = new Padding(8, 2, 0, 0);
+        openBtn.Anchor = AnchorStyles.Right;
+        accBar.Controls.Add(openBtn, 1, 0);
         accLayout.Controls.Add(accBar, 0, 1);
         grpAcc.Controls.Add(accLayout);
         root.Controls.Add(grpAcc, 0, 0);
 
-        // ==================== ② 分享链接 ====================
-        var grpShare = MakeCard("② 分享链接 — 支持直接粘贴整段夸克分享口令");
+        // ② 分享浏览器（带复选框多选 + 文件夹递归）
+        var grpShare = MakeCard("② 分享链接浏览 — 可勾选多个文件或整个文件夹递归下载（双击进入子目录）");
         var shareLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
         shareLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         shareLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
@@ -338,40 +395,15 @@ public class MainForm : Form
         urlRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96));
         urlRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
-        var lblUrl = new Label
-        {
-            Text = "分享链接：",
-            AutoSize = true,
-            Anchor = AnchorStyles.Left,
-            Margin = new Padding(0, 0, 6, 0)
-        };
-        _urlBox = new TextBox
-        {
-            Anchor = AnchorStyles.Left | AnchorStyles.Right,
-            PlaceholderText = "粘贴 https://pan.quark.cn/s/... 或整段夸克分享文案",
-            Margin = new Padding(0, 0, 12, 0)
-        };
-        var lblPwd = new Label
-        {
-            Text = "提取码：",
-            AutoSize = true,
-            Anchor = AnchorStyles.Left,
-            Margin = new Padding(0, 0, 6, 0)
-        };
-        _pwdBox = new TextBox
-        {
-            Anchor = AnchorStyles.Left | AnchorStyles.Right,
-            PlaceholderText = "可选",
-            Margin = new Padding(0, 0, 10, 0)
-        };
-        var parseBtn = MakeBtn("解析分享", async (_, _) => await ParseShareAsync(), primary: true, minWidth: 96);
+        urlRow.Controls.Add(new Label { Text = "分享链接：", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 6, 0) }, 0, 0);
+        _urlBox = new TextBox { Anchor = AnchorStyles.Left | AnchorStyles.Right, PlaceholderText = "粘贴 https://pan.quark.cn/s/... 或整段夸克分享口令", Margin = new Padding(0, 0, 10, 0) };
+        urlRow.Controls.Add(_urlBox, 1, 0);
+        urlRow.Controls.Add(new Label { Text = "提取码：", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 6, 0) }, 2, 0);
+        _pwdBox = new TextBox { Anchor = AnchorStyles.Left | AnchorStyles.Right, PlaceholderText = "可选", Margin = new Padding(0, 0, 10, 0) };
+        urlRow.Controls.Add(_pwdBox, 3, 0);
+        var parseBtn = MakeBtn("解析分享", async (_, _) => await ParseShareAsync(), "primary", 96);
         parseBtn.Anchor = AnchorStyles.Right;
         parseBtn.Margin = Padding.Empty;
-
-        urlRow.Controls.Add(lblUrl, 0, 0);
-        urlRow.Controls.Add(_urlBox, 1, 0);
-        urlRow.Controls.Add(lblPwd, 2, 0);
-        urlRow.Controls.Add(_pwdBox, 3, 0);
         urlRow.Controls.Add(parseBtn, 4, 0);
         shareLayout.Controls.Add(urlRow, 0, 0);
 
@@ -380,18 +412,16 @@ public class MainForm : Form
         navRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         navRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
-        _pathLabel = new Label
-        {
-            Text = "当前路径：根目录",
-            AutoSize = true,
-            Anchor = AnchorStyles.Left,
-            ForeColor = Color.FromArgb(51, 65, 85)
-        };
-        var upBtn = MakeBtn("返回上一级", async (_, _) => await GoUpAsync(), minWidth: 96, height: 30);
-        upBtn.Anchor = AnchorStyles.Right;
-        upBtn.Margin = Padding.Empty;
+        _pathLabel = new Label { Text = "当前路径：根目录", AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = Color.FromArgb(51, 65, 85) };
         navRow.Controls.Add(_pathLabel, 0, 0);
-        navRow.Controls.Add(upBtn, 1, 0);
+
+        var navBtns = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Anchor = AnchorStyles.Right, Margin = Padding.Empty };
+        navBtns.Controls.Add(MakeBtn("全选", (_, _) => SetAllChecks(true), height: 28, minWidth: 64));
+        navBtns.Controls.Add(MakeBtn("取消全选", (_, _) => SetAllChecks(false), height: 28, minWidth: 84));
+        var upBtn = MakeBtn("返回上一级", async (_, _) => await GoUpAsync(), height: 28, minWidth: 96);
+        upBtn.Margin = Padding.Empty;
+        navBtns.Controls.Add(upBtn);
+        navRow.Controls.Add(navBtns, 1, 0);
         shareLayout.Controls.Add(navRow, 0, 1);
 
         _fileList = new ListView
@@ -399,110 +429,148 @@ public class MainForm : Form
             Dock = DockStyle.Fill,
             View = View.Details,
             FullRowSelect = true,
-            MultiSelect = false,
+            CheckBoxes = true,
             GridLines = true,
             BorderStyle = BorderStyle.FixedSingle,
             Margin = new Padding(0, 4, 0, 0)
         };
-        _fileList.Columns.Add("文件名", 620);
+        EnableDoubleBuffer(_fileList);
+        _fileList.Columns.Add("文件名（勾选即可批量/整文件夹下载）", 660);
         _fileList.Columns.Add("大小", 130, HorizontalAlignment.Right);
         _fileList.Columns.Add("类型", 100);
         _fileList.Resize += (_, _) => FitListViewColumns(_fileList, [130, 100]);
-        _fileList.SelectedIndexChanged += (_, _) => OnFileSelect();
+        _fileList.ItemChecked += (_, _) => UpdateSelectionSummary();
+        _fileList.SelectedIndexChanged += (_, _) => UpdateSelectionSummary();
         _fileList.DoubleClick += async (_, _) => await OnFileDoubleClickAsync();
         shareLayout.Controls.Add(_fileList, 0, 2);
 
         grpShare.Controls.Add(shareLayout);
         root.Controls.Add(grpShare, 0, 1);
 
-        // ==================== ③ 下载控制 ====================
-        var grpDl = MakeCard("③ 多账号并发下载 — 自动申请加速令牌 + 1 MiB 线路测速 + 断点续传");
-        var dlLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
-        dlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        dlLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        dlLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-        dlLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
-        dlLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        // ③ 底部批量下载操作栏
+        var grpAct = MakeCard("③ 添加到多任务下载队列");
+        grpAct.Margin = Padding.Empty;
+        var actRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 6, RowCount = 1 };
+        actRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        actRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        actRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));
+        actRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        actRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45));
+        actRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        actRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
-        // 第一行：保存目录 + 参数
-        var r1 = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 7, RowCount = 1, Margin = Padding.Empty };
-        r1.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        r1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        r1.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        r1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        r1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        r1.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 68));
-        r1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        r1.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 68));
-
-        r1.Controls.Add(new Label { Text = "保存到：", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 6, 0) }, 0, 0);
+        actRow.Controls.Add(new Label { Text = "保存到：", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 6, 0) }, 0, 0);
         _outBox = new TextBox { Text = _defaultOut, Anchor = AnchorStyles.Left | AnchorStyles.Right, Margin = new Padding(0, 0, 8, 0) };
-        r1.Controls.Add(_outBox, 1, 0);
-        var chooseBtn = MakeBtn("选择目录", (_, _) => ChooseOut(), height: 30);
+        actRow.Controls.Add(_outBox, 1, 0);
+        var chooseBtn = MakeBtn("选择目录", (_, _) => ChooseOut(), height: 32);
         chooseBtn.Anchor = AnchorStyles.Left;
-        chooseBtn.Margin = new Padding(0, 0, 16, 0);
-        r1.Controls.Add(chooseBtn, 2, 0);
-        r1.Controls.Add(new Label { Text = "每账号连接：", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 6, 0) }, 3, 0);
-        _connNum = new NumericUpDown { Minimum = 1, Maximum = 16, Value = 4, Anchor = AnchorStyles.Left | AnchorStyles.Right, Margin = new Padding(0, 0, 14, 0) };
-        r1.Controls.Add(_connNum, 4, 0);
-        r1.Controls.Add(new Label { Text = "每段 MiB：", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 6, 0) }, 5, 0);
-        _chunkNum = new NumericUpDown { Minimum = 1, Maximum = 64, Value = 8, Anchor = AnchorStyles.Left | AnchorStyles.Right, Margin = Padding.Empty };
-        r1.Controls.Add(_chunkNum, 6, 0);
-        dlLayout.Controls.Add(r1, 0, 0);
+        chooseBtn.Margin = new Padding(0, 0, 14, 0);
+        actRow.Controls.Add(chooseBtn, 2, 0);
 
-        // 第二行：已选文件 + 开始/停止按钮
-        var r2 = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty };
-        r2.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        r2.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        r2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        r2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-
-        _selLabel = new Label
+        _selCountLabel = new Label
         {
-            Text = "未选择文件（请先解析分享并在列表中单击一个文件）",
+            Text = "勾选或选中文件/文件夹后点右侧下载",
             AutoSize = true,
             AutoEllipsis = true,
             Anchor = AnchorStyles.Left,
             ForeColor = Color.FromArgb(30, 64, 175)
         };
-        _startBtn = MakeBtn("开始高速下载", (_, _) => StartDownload(), primary: true, minWidth: 118, height: 32);
-        _startBtn.Anchor = AnchorStyles.Right;
-        _startBtn.Margin = new Padding(8, 0, 8, 0);
+        actRow.Controls.Add(_selCountLabel, 3, 0);
 
-        _stopBtn = MakeBtn("停止", (_, _) => StopDownload(), danger: true, minWidth: 80, height: 32);
-        _stopBtn.Enabled = false;
-        _stopBtn.Anchor = AnchorStyles.Right;
-        _stopBtn.Margin = Padding.Empty;
+        _dlSelBtn = MakeBtn("下载所选（含文件夹）", async (_, _) => await EnqueueSelectedAsync(false), "primary", 168, 34);
+        _dlSelBtn.Anchor = AnchorStyles.Right;
+        _dlSelBtn.Margin = new Padding(8, 0, 8, 0);
+        actRow.Controls.Add(_dlSelBtn, 4, 0);
 
-        r2.Controls.Add(_selLabel, 0, 0);
-        r2.Controls.Add(_startBtn, 1, 0);
-        r2.Controls.Add(_stopBtn, 2, 0);
-        dlLayout.Controls.Add(r2, 0, 1);
+        _dlAllBtn = MakeBtn("下载当前全部", async (_, _) => await EnqueueSelectedAsync(true), "success", 120, 34);
+        _dlAllBtn.Anchor = AnchorStyles.Right;
+        _dlAllBtn.Margin = Padding.Empty;
+        actRow.Controls.Add(_dlAllBtn, 5, 0);
 
-        // 第三行：进度条
-        _progress = new ProgressBar
+        grpAct.Controls.Add(actRow);
+        root.Controls.Add(grpAct, 0, 2);
+
+        _tabBrowse.Controls.Add(root);
+    }
+
+    private void BuildQueueTab()
+    {
+        var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 118));   // 并发控制与总进度
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 62));     // 任务队列列表
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 38));     // 实时日志
+
+        // 顶部并发控制卡
+        var grpCtrl = MakeCard("并发引擎控制 — 多任务并行 × 多账号多线程 Range 分片");
+        var ctrlLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
+        ctrlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        ctrlLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+        ctrlLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 20));
+        ctrlLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        var bar = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
+        bar.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+        var paramsFlow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty, Padding = new Padding(0, 4, 0, 0) };
+        paramsFlow.Controls.Add(new Label { Text = "同时任务数：", AutoSize = true, Margin = new Padding(0, 5, 4, 0) });
+        _parallelNum = new NumericUpDown { Minimum = 1, Maximum = 8, Value = 3, Width = 54, Margin = new Padding(0, 2, 12, 0) };
+        paramsFlow.Controls.Add(_parallelNum);
+        paramsFlow.Controls.Add(new Label { Text = "每号线程：", AutoSize = true, Margin = new Padding(0, 5, 4, 0) });
+        _connNum = new NumericUpDown { Minimum = 1, Maximum = 16, Value = 4, Width = 54, Margin = new Padding(0, 2, 12, 0) };
+        paramsFlow.Controls.Add(_connNum);
+        paramsFlow.Controls.Add(new Label { Text = "每段 MiB：", AutoSize = true, Margin = new Padding(0, 5, 4, 0) });
+        _chunkNum = new NumericUpDown { Minimum = 1, Maximum = 64, Value = 8, Width = 54, Margin = new Padding(0, 2, 10, 0) };
+        paramsFlow.Controls.Add(_chunkNum);
+        bar.Controls.Add(paramsFlow, 0, 0);
+
+        var btnsFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false, Margin = Padding.Empty, Padding = new Padding(0, 2, 0, 0) };
+        var btnOpen2 = MakeBtn("打开目录", (_, _) => OpenOutDir(), height: 32);
+        btnOpen2.Margin = Padding.Empty;
+        var btnClearAll = MakeBtn("清空队列", (_, _) => ClearQueue(false), "danger", height: 32);
+        var btnClearDone = MakeBtn("清理已完成", (_, _) => ClearQueue(true), height: 32);
+        var btnRetry = MakeBtn("重试失败项", (_, _) => RetryFailed(), height: 32);
+        _stopQueueBtn = MakeBtn("暂停全部", (_, _) => StopQueue(), "danger", height: 32);
+        _stopQueueBtn.Enabled = false;
+        _startQueueBtn = MakeBtn("开始 / 继续队列", (_, _) => StartQueueIfNeeded(), "primary", height: 32);
+
+        btnsFlow.Controls.AddRange([btnOpen2, btnClearAll, btnClearDone, btnRetry, _stopQueueBtn, _startQueueBtn]);
+        bar.Controls.Add(btnsFlow, 1, 0);
+        ctrlLayout.Controls.Add(bar, 0, 0);
+
+        _totalProgress = new ProgressBar { Dock = DockStyle.Fill, Maximum = 1000, Margin = new Padding(0, 4, 0, 2) };
+        ctrlLayout.Controls.Add(_totalProgress, 0, 1);
+
+        _statusLabel = new Label { Text = "队列空闲 — 在“分享浏览”页勾选文件或文件夹即可一键加入并发下载", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, ForeColor = Color.FromArgb(71, 85, 105) };
+        ctrlLayout.Controls.Add(_statusLabel, 0, 2);
+
+        grpCtrl.Controls.Add(ctrlLayout);
+        root.Controls.Add(grpCtrl, 0, 0);
+
+        // 任务列表
+        var grpList = MakeCard("下载任务列表（实时字节级进度与瞬时速度）");
+        _queueList = new ListView
         {
             Dock = DockStyle.Fill,
-            Maximum = 1000,
-            Margin = new Padding(0, 4, 0, 2)
+            View = View.Details,
+            FullRowSelect = true,
+            GridLines = true,
+            BorderStyle = BorderStyle.FixedSingle
         };
-        dlLayout.Controls.Add(_progress, 0, 2);
+        EnableDoubleBuffer(_queueList);
+        _queueList.Columns.Add("文件 / 目录路径", 560);
+        _queueList.Columns.Add("大小", 110, HorizontalAlignment.Right);
+        _queueList.Columns.Add("进度", 95, HorizontalAlignment.Right);
+        _queueList.Columns.Add("实时速度", 115, HorizontalAlignment.Right);
+        _queueList.Columns.Add("状态", 110);
+        _queueList.Resize += (_, _) => FitListViewColumns(_queueList, [110, 95, 115, 110]);
+        grpList.Controls.Add(_queueList);
+        root.Controls.Add(grpList, 0, 1);
 
-        // 第四行：状态文字
-        _statusLabel = new Label
-        {
-            Text = "状态：就绪",
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleLeft,
-            ForeColor = Color.FromArgb(71, 85, 105)
-        };
-        dlLayout.Controls.Add(_statusLabel, 0, 3);
-
-        grpDl.Controls.Add(dlLayout);
-        root.Controls.Add(grpDl, 0, 2);
-
-        // ==================== ④ 运行日志 ====================
-        var grpLog = MakeCard("④ 运行日志");
+        // 日志
+        var grpLog = MakeCard("实时运行日志");
         grpLog.Margin = Padding.Empty;
         _logBox = new TextBox
         {
@@ -516,13 +584,9 @@ public class MainForm : Form
             ForeColor = Color.FromArgb(226, 232, 240)
         };
         grpLog.Controls.Add(_logBox);
-        root.Controls.Add(grpLog, 0, 3);
+        root.Controls.Add(grpLog, 0, 2);
 
-        Shown += (_, _) =>
-        {
-            FitListViewColumns(_accList, [160, 200]);
-            FitListViewColumns(_fileList, [130, 100]);
-        };
+        _tabQueue.Controls.Add(root);
     }
 
     private static void FitListViewColumns(ListView lv, int[] fixedTailWidths)
@@ -530,8 +594,7 @@ public class MainForm : Form
         if (lv.Columns.Count != fixedTailWidths.Length + 1) return;
         int avail = lv.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - 6;
         int fixedSum = fixedTailWidths.Sum();
-        int first = Math.Max(220, avail - fixedSum);
-        lv.Columns[0].Width = first;
+        lv.Columns[0].Width = Math.Max(220, avail - fixedSum);
         for (int i = 0; i < fixedTailWidths.Length; i++)
             lv.Columns[i + 1].Width = fixedTailWidths[i];
     }
@@ -548,7 +611,42 @@ public class MainForm : Form
         Ui(() => _logBox.AppendText($"[{DateTime.Now:HH:mm:ss}] {msg}{Environment.NewLine}"));
     }
 
-    private void SetStatus(string text) => Ui(() => _statusLabel.Text = $"状态：{text}");
+    private void SetStatus(string text) => Ui(() => _statusLabel.Text = text);
+
+    private void UpdateGlobalDashboard()
+    {
+        long delta = Interlocked.Exchange(ref _windowBytes, 0);
+        double inst = delta / 0.5;
+        _globalSpeedBps = _queueRunning ? (_globalSpeedBps * 0.45 + inst * 0.55) : 0;
+
+        int totalCount, doneCount, runCount;
+        long totalBytes = 0, doneBytes = 0;
+        lock (_queueLock)
+        {
+            totalCount = _queue.Count;
+            doneCount = _queue.Count(x => x.IsCompleted);
+            runCount = _queue.Count(x => x.IsRunning);
+            foreach (var t in _queue)
+            {
+                totalBytes += t.TotalBytes;
+                doneBytes += Math.Min(t.TotalBytes, t.DownloadedBytes);
+            }
+        }
+
+        _badgeSpeed.Text = $"总速度：{DownloadEngine.HumanSize(_globalSpeedBps)}/s";
+        _badgeQueue.Text = $"队列：{doneCount}/{totalCount}";
+        _tabQueue.Text = $"⚡ 下载任务队列 ({doneCount}/{totalCount})";
+
+        if (totalBytes > 0)
+        {
+            double pct = Math.Clamp(doneBytes * 100.0 / totalBytes, 0, 100);
+            _totalProgress.Value = Math.Clamp((int)(pct * 10), 0, 1000);
+            if (_queueRunning)
+            {
+                _statusLabel.Text = $"总进度 {pct:F1}%  ·  {DownloadEngine.HumanSize(doneBytes)} / {DownloadEngine.HumanSize(totalBytes)}  ·  实时总速度 {DownloadEngine.HumanSize(_globalSpeedBps)}/s  ·  {runCount} 任务并行中";
+            }
+        }
+    }
 
     private void RenderAccounts()
     {
@@ -569,7 +667,7 @@ public class MainForm : Form
                 item.SubItems.Add(tstr);
                 _accList.Items.Add(item);
             }
-            _badgeLabel.Text = $"账号池：{okCount}/{snap.Count} 可用";
+            _badgeAcc.Text = $"账号：{okCount}/{snap.Count} 可用";
         });
     }
 
@@ -587,26 +685,15 @@ public class MainForm : Form
         Process.Start(new ProcessStartInfo("explorer.exe", dir) { UseShellExecute = true });
     }
 
+    // ==================== 账号池逻辑 ====================
     private void AddLogin()
     {
-        if (_edgePath == null)
-        {
-            MessageBox.Show(this, "未找到 Microsoft Edge，请使用“手动粘贴 Cookie”。", "提示");
-            return;
-        }
-        if (_loginDlg != null && !_loginDlg.IsDisposed)
-        {
-            _loginDlg.Activate();
-            return;
-        }
+        if (_edgePath == null) { MessageBox.Show(this, "未找到 Microsoft Edge，请使用“手动粘贴 Cookie”。", "提示"); return; }
+        if (_loginDlg != null && !_loginDlg.IsDisposed) { _loginDlg.Activate(); return; }
 
         int port = FreePort();
         string prof = Path.Combine(_profilesDir, Guid.NewGuid().ToString("N")[..10]);
-        var psi = new ProcessStartInfo
-        {
-            FileName = _edgePath,
-            UseShellExecute = false
-        };
+        var psi = new ProcessStartInfo { FileName = _edgePath, UseShellExecute = false };
         psi.ArgumentList.Add($"--remote-debugging-port={port}");
         psi.ArgumentList.Add($"--user-data-dir={prof}");
         psi.ArgumentList.Add("--no-first-run");
@@ -636,31 +723,16 @@ public class MainForm : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
 
-        var tip = new Label
+        layout.Controls.Add(new Label
         {
             Text = "1. 在弹出的 Edge 窗口里扫码或手机号登录夸克网盘\r\n2. 进入网盘主页后，点击下方“我已登录，抓取 Cookie”\r\n3. 抓取成功后会自动关闭该专用浏览器窗口",
             Dock = DockStyle.Fill
-        };
-        var st = new Label
-        {
-            Text = "等待登录…",
-            ForeColor = Color.FromArgb(37, 99, 235),
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleLeft
-        };
+        }, 0, 0);
+        var st = new Label { Text = "等待登录…", ForeColor = Color.FromArgb(37, 99, 235), Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
+        layout.Controls.Add(st, 0, 1);
 
-        var btnRow = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            FlowDirection = FlowDirection.RightToLeft,
-            WrapContents = false,
-            Padding = new Padding(0, 4, 0, 0)
-        };
-        var btnCancel = MakeBtn("取消", async (_, _) =>
-        {
-            await CloseLoginBrowserAsync();
-            dlg.Close();
-        }, minWidth: 84);
+        var btnRow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false, Padding = new Padding(0, 4, 0, 0) };
+        var btnCancel = MakeBtn("取消", async (_, _) => { await CloseLoginBrowserAsync(); dlg.Close(); }, minWidth: 84);
         btnCancel.Margin = Padding.Empty;
 
         Button btnCap = null!;
@@ -687,15 +759,11 @@ public class MainForm : Form
                 st.Text = "抓取失败：" + ex.Message;
                 btnCap.Enabled = true;
             }
-        }, primary: true, minWidth: 180);
+        }, "primary", 180);
         btnCap.Margin = new Padding(0, 0, 10, 0);
 
-        btnRow.Controls.Add(btnCancel);
-        btnRow.Controls.Add(btnCap);
-        layout.Controls.Add(tip, 0, 0);
-        layout.Controls.Add(st, 0, 1);
+        btnRow.Controls.AddRange([btnCancel, btnCap]);
         layout.Controls.Add(btnRow, 0, 2);
-
         dlg.FormClosing += async (_, _) => await CloseLoginBrowserAsync();
         dlg.Controls.Add(layout);
         dlg.Show(this);
@@ -708,10 +776,7 @@ public class MainForm : Form
         _loginPort = null;
         _loginProc = null;
         if (port.HasValue) await CdpClient.CloseBrowserAsync(port.Value);
-        if (proc != null)
-        {
-            try { if (!proc.HasExited) proc.Kill(true); } catch { }
-        }
+        if (proc != null) { try { if (!proc.HasExited) proc.Kill(true); } catch { } }
     }
 
     private void UpsertAccount(string nickname, string cookie, string tag = "")
@@ -727,23 +792,12 @@ public class MainForm : Form
                 : null;
             if (existing != null)
             {
-                existing.nickname = nick;
-                existing.cookie = cookie;
-                existing.status = "ok";
-                existing.last_check = now;
-                action = "已更新（同一账号自动去重）";
+                existing.nickname = nick; existing.cookie = cookie; existing.status = "ok"; existing.last_check = now;
+                action = "已更新（自动去重）";
             }
             else
             {
-                _accounts.Add(new AccountRecord
-                {
-                    id = Guid.NewGuid().ToString("N")[..12],
-                    nickname = nick,
-                    cookie = cookie,
-                    status = "ok",
-                    created = now,
-                    last_check = now
-                });
+                _accounts.Add(new AccountRecord { id = Guid.NewGuid().ToString("N")[..12], nickname = nick, cookie = cookie, status = "ok", created = now, last_check = now });
                 action = "已添加";
             }
         }
@@ -756,21 +810,13 @@ public class MainForm : Form
     {
         using var dlg = new Form
         {
-            Text = "手动粘贴 Cookie",
-            Size = new Size(640, 280),
-            StartPosition = FormStartPosition.CenterParent,
-            FormBorderStyle = FormBorderStyle.FixedDialog,
-            MaximizeBox = false,
-            MinimizeBox = false,
-            Font = Font,
-            BackColor = Color.White,
-            Padding = new Padding(14)
+            Text = "手动粘贴 Cookie", Size = new Size(640, 280), StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false, Font = Font, BackColor = Color.White, Padding = new Padding(14)
         };
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-
         layout.Controls.Add(new Label { Text = "粘贴完整 Cookie（必须包含 __pus、__puus）：", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft }, 0, 0);
         var txt = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill, Margin = new Padding(0, 6, 0, 8) };
         layout.Controls.Add(txt, 0, 1);
@@ -791,17 +837,11 @@ public class MainForm : Form
                 dlg.DialogResult = DialogResult.OK;
                 dlg.Close();
             }
-            catch (Exception ex)
-            {
-                MessageBox.Show(dlg, ex.Message, "Cookie 无效");
-                ok.Enabled = true;
-            }
-        }, primary: true, minWidth: 110);
+            catch (Exception ex) { MessageBox.Show(dlg, ex.Message, "Cookie 无效"); ok.Enabled = true; }
+        }, "primary", 110);
         ok.Margin = new Padding(0, 0, 10, 0);
-        btnRow.Controls.Add(cancel);
-        btnRow.Controls.Add(ok);
+        btnRow.Controls.AddRange([cancel, ok]);
         layout.Controls.Add(btnRow, 0, 2);
-
         dlg.Controls.Add(layout);
         dlg.ShowDialog(this);
     }
@@ -811,43 +851,31 @@ public class MainForm : Form
         List<AccountRecord> snap;
         lock (_accLock) snap = _accounts.ToList();
         if (snap.Count == 0) return;
-        SetStatus("正在检查所有账号登录状态…");
+        Log("正在检查所有账号登录状态…");
         await Task.WhenAll(snap.Select(async a =>
         {
             try
             {
                 string ck = await QuarkApi.RefreshSessionAsync(a.cookie);
                 var (nick, ck2) = await QuarkApi.AccountInfoAsync(ck);
-                lock (_accLock)
-                {
-                    a.cookie = ck2;
-                    a.nickname = string.IsNullOrEmpty(nick) ? a.nickname : nick;
-                    a.status = "ok";
-                    a.last_check = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                }
+                lock (_accLock) { a.cookie = ck2; a.nickname = string.IsNullOrEmpty(nick) ? a.nickname : nick; a.status = "ok"; a.last_check = DateTimeOffset.UtcNow.ToUnixTimeSeconds(); }
                 Log($"账号可用：{a.nickname}");
             }
             catch (Exception ex)
             {
-                lock (_accLock)
-                {
-                    a.status = "expired";
-                    a.last_check = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                }
+                lock (_accLock) { a.status = "expired"; a.last_check = DateTimeOffset.UtcNow.ToUnixTimeSeconds(); }
                 Log($"账号失效：{a.nickname} — {ex.Message}");
             }
         }));
         SaveAccounts();
         RenderAccounts();
-        SetStatus("账号检查完成");
     }
 
     private void DeleteSelected()
     {
         if (_accList.SelectedItems.Count == 0) return;
         var ids = _accList.SelectedItems.Cast<ListViewItem>().Select(i => i.Tag?.ToString() ?? "").ToHashSet();
-        if (MessageBox.Show(this, $"从账号池移除选中的 {ids.Count} 个账号？", "确认", MessageBoxButtons.YesNo) != DialogResult.Yes)
-            return;
+        if (MessageBox.Show(this, $"从账号池移除选中的 {ids.Count} 个账号？", "确认", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
         lock (_accLock) _accounts.RemoveAll(a => ids.Contains(a.id));
         SaveAccounts();
         RenderAccounts();
@@ -856,10 +884,10 @@ public class MainForm : Form
 
     private AccountRecord? PickAccount()
     {
-        lock (_accLock)
-            return _accounts.FirstOrDefault(a => a.status == "ok") ?? _accounts.FirstOrDefault();
+        lock (_accLock) return _accounts.FirstOrDefault(a => a.status == "ok") ?? _accounts.FirstOrDefault();
     }
 
+    // ==================== 分享浏览逻辑 ====================
     private async Task ParseShareAsync()
     {
         string url = _urlBox.Text.Trim();
@@ -870,7 +898,7 @@ public class MainForm : Form
         try { (pwdId, passcode) = QuarkApi.ParseShareUrl(url, _pwdBox.Text); }
         catch (Exception ex) { MessageBox.Show(this, ex.Message, "链接无效"); return; }
 
-        SetStatus("正在解析分享…");
+        _selCountLabel.Text = "正在解析分享…";
         try
         {
             string ck = await QuarkApi.RefreshSessionAsync(acc.cookie);
@@ -878,21 +906,18 @@ public class MainForm : Form
             var (files, ck3) = await QuarkApi.ShareDetailAsync(ck2, pwdId, stoken, "0");
             lock (_accLock) { acc.cookie = ck3; acc.status = "ok"; }
             SaveAccounts();
-            _sharePwdId = pwdId;
-            _sharePasscode = passcode;
-            _shareStoken = stoken;
-            _sharePdirFid = "0";
+            _sharePwdId = pwdId; _sharePasscode = passcode; _shareStoken = stoken; _sharePdirFid = "0";
             _dirStack.Clear();
             _dirStack.Add(("0", "根目录"));
             ShowFiles(files, "根目录");
-            Log($"分享解析成功，根目录 {files.Count} 项");
+            Log($"分享解析成功，根目录共 {files.Count} 项（含 {files.Count(x => x.IsDir)} 个文件夹）");
         }
         catch (Exception ex)
         {
             Log($"分享解析失败：{ex.Message}");
             MessageBox.Show(this, ex.Message, "解析失败");
+            _selCountLabel.Text = "解析失败";
         }
-        finally { SetStatus("就绪"); }
     }
 
     private void ShowFiles(List<ShareFileItem> files, string label)
@@ -900,26 +925,53 @@ public class MainForm : Form
         Ui(() =>
         {
             _currentFiles = files;
+            _fileList.BeginUpdate();
             _fileList.Items.Clear();
-            _selLabel.Text = "未选择文件（单击选中文件，双击进入文件夹）";
             foreach (var f in files)
             {
                 var item = new ListViewItem((f.IsDir ? "📁 " : "📄 ") + f.FileName) { Tag = f };
-                item.SubItems.Add(f.IsDir ? "-" : DownloadEngine.HumanSize(f.Size));
-                item.SubItems.Add(f.IsDir ? "文件夹" : "文件");
+                item.SubItems.Add(f.IsDir ? "文件夹" : DownloadEngine.HumanSize(f.Size));
+                item.SubItems.Add(f.IsDir ? "目录(可递归)" : "文件");
                 _fileList.Items.Add(item);
             }
-            _pathLabel.Text = $"当前路径：{label}";
+            _fileList.EndUpdate();
+            _pathLabel.Text = $"当前路径：{label}（共 {files.Count} 项）";
+            UpdateSelectionSummary();
         });
     }
 
-    private void OnFileSelect()
+    private void SetAllChecks(bool check)
     {
-        if (_fileList.SelectedItems.Count == 0) return;
-        if (_fileList.SelectedItems[0].Tag is not ShareFileItem f) return;
-        _selLabel.Text = f.IsDir
-            ? $"已选文件夹：📁 {f.FileName}（双击进入）"
-            : $"已选文件：📄 {f.FileName}  ({DownloadEngine.HumanSize(f.Size)})";
+        _fileList.BeginUpdate();
+        foreach (ListViewItem it in _fileList.Items) it.Checked = check;
+        _fileList.EndUpdate();
+        UpdateSelectionSummary();
+    }
+
+    private List<ShareFileItem> GetTargetItems(bool allInDir)
+    {
+        if (allInDir) return _currentFiles.ToList();
+        var checkedItems = _fileList.CheckedItems.Cast<ListViewItem>()
+            .Select(i => i.Tag as ShareFileItem).Where(x => x != null).Cast<ShareFileItem>().ToList();
+        if (checkedItems.Count > 0) return checkedItems;
+        return _fileList.SelectedItems.Cast<ListViewItem>()
+            .Select(i => i.Tag as ShareFileItem).Where(x => x != null).Cast<ShareFileItem>().ToList();
+    }
+
+    private void UpdateSelectionSummary()
+    {
+        var list = GetTargetItems(false);
+        if (list.Count == 0)
+        {
+            _selCountLabel.Text = "勾选或选中文件/文件夹后点右侧下载";
+            return;
+        }
+        int dirs = list.Count(x => x.IsDir);
+        int files = list.Count - dirs;
+        long bytes = list.Where(x => !x.IsDir).Sum(x => x.Size);
+        _selCountLabel.Text = dirs > 0
+            ? $"已选 {dirs} 个文件夹 + {files} 个文件（将自动递归展开子目录）"
+            : $"已选 {files} 个文件，共 {DownloadEngine.HumanSize(bytes)}";
     }
 
     private async Task OnFileDoubleClickAsync()
@@ -929,7 +981,6 @@ public class MainForm : Form
         if (_sharePwdId == null || _shareStoken == null) return;
         var acc = PickAccount();
         if (acc == null) return;
-        SetStatus("读取文件夹…");
         try
         {
             string ck = await QuarkApi.RefreshSessionAsync(acc.cookie);
@@ -941,7 +992,6 @@ public class MainForm : Form
             ShowFiles(files, string.Join("/", _dirStack.Select(x => x.name)));
         }
         catch (Exception ex) { Log($"进入目录失败：{ex.Message}"); }
-        finally { SetStatus("就绪"); }
     }
 
     private async Task GoUpAsync()
@@ -963,45 +1013,126 @@ public class MainForm : Form
         catch (Exception ex) { Log($"返回上级失败：{ex.Message}"); }
     }
 
-    private void StartDownload()
+    // ==================== 文件夹递归入队 & 多任务多线程调度 ====================
+    private async Task EnqueueSelectedAsync(bool allInDir)
     {
-        if (_dlCts != null) { MessageBox.Show(this, "已有下载任务正在运行"); return; }
-        if (_sharePwdId == null) { MessageBox.Show(this, "请先解析分享链接"); return; }
-        if (_fileList.SelectedItems.Count == 0 || _fileList.SelectedItems[0].Tag is not ShareFileItem f || f.IsDir)
-        {
-            MessageBox.Show(this, "请选择一个具体文件");
-            return;
-        }
-        List<AccountRecord> accounts;
-        lock (_accLock) accounts = _accounts.Where(a => !string.IsNullOrEmpty(a.cookie)).ToList();
-        if (accounts.Count == 0) { MessageBox.Show(this, "请先添加账号"); return; }
+        if (_sharePwdId == null || _shareStoken == null) { MessageBox.Show(this, "请先解析分享链接"); return; }
+        var targets = GetTargetItems(allInDir);
+        if (targets.Count == 0) { MessageBox.Show(this, "请先勾选或选中至少一个文件/文件夹"); return; }
+        var acc = PickAccount();
+        if (acc == null) { MessageBox.Show(this, "请先在账号池里添加一个账号"); return; }
 
         string outDir = string.IsNullOrWhiteSpace(_outBox.Text) ? _defaultOut : _outBox.Text.Trim();
         Directory.CreateDirectory(outDir);
-        string outPath = Path.Combine(outDir, SanitizeName(f.FileName));
-        if (File.Exists(outPath))
+
+        _dlSelBtn.Enabled = false;
+        _dlAllBtn.Enabled = false;
+        _selCountLabel.Text = "正在递归扫描文件夹结构…";
+
+        try
         {
-            if (MessageBox.Show(this, $"{outPath}\n已存在，继续会续传/覆盖，是否继续？", "确认", MessageBoxButtons.YesNo) != DialogResult.Yes)
+            string ck = await QuarkApi.RefreshSessionAsync(acc.cookie);
+            var (items, ck2) = await DownloadEngine.ExpandSelectionAsync(
+                ck, _sharePwdId, _sharePasscode, _shareStoken, _sharePdirFid, targets, outDir, Log, CancellationToken.None);
+            lock (_accLock) acc.cookie = ck2;
+            SaveAccounts();
+
+            if (items.Count == 0)
+            {
+                MessageBox.Show(this, "所选文件夹下没有可下载的文件");
                 return;
+            }
+
+            int added = 0;
+            lock (_queueLock)
+            {
+                foreach (var item in items)
+                {
+                    if (_queue.Any(q => q.Fid == item.Fid && q.OutPath == item.OutPath && !q.IsCompleted))
+                        continue;
+                    _queue.Add(item);
+                    AddQueueRowUi(item);
+                    added++;
+                }
+            }
+            Log($"已加入下载队列：{added} 个文件（共 {DownloadEngine.HumanSize(items.Sum(x => x.TotalBytes))}）");
+            _tabs.SelectedTab = _tabQueue;
+            StartQueueIfNeeded();
         }
+        catch (Exception ex)
+        {
+            Log($"扫描入队失败：{ex.Message}");
+            MessageBox.Show(this, ex.Message, "扫描失败");
+        }
+        finally
+        {
+            _dlSelBtn.Enabled = true;
+            _dlAllBtn.Enabled = true;
+            UpdateSelectionSummary();
+        }
+    }
 
-        int per = (int)_connNum.Value;
+    private void AddQueueRowUi(DownloadTaskItem task)
+    {
+        Ui(() =>
+        {
+            var row = new ListViewItem(task.RelativePath) { Tag = task.Id };
+            row.SubItems.Add(DownloadEngine.HumanSize(task.TotalBytes));
+            row.SubItems.Add("0.0%");
+            row.SubItems.Add("-");
+            row.SubItems.Add(task.Status);
+            _queueList.Items.Add(row);
+            _queueRowMap[task.Id] = row;
+        });
+    }
+
+    private void UpdateQueueRowUi(DownloadTaskItem task)
+    {
+        Ui(() =>
+        {
+            if (!_queueRowMap.TryGetValue(task.Id, out var row)) return;
+            double pct = task.TotalBytes > 0 ? Math.Clamp(task.DownloadedBytes * 100.0 / task.TotalBytes, 0, 100) : (task.IsCompleted ? 100 : 0);
+            row.SubItems[1].Text = DownloadEngine.HumanSize(task.TotalBytes);
+            row.SubItems[2].Text = $"{pct:F1}%";
+            row.SubItems[3].Text = task.SpeedBps > 100 ? $"{DownloadEngine.HumanSize(task.SpeedBps)}/s" : "-";
+            row.SubItems[4].Text = task.Status;
+            row.ForeColor = task.Status switch
+            {
+                "✅ 完成" => Color.FromArgb(22, 163, 74),
+                "❌ 失败" => Color.FromArgb(220, 38, 38),
+                "下载中" => Color.FromArgb(37, 99, 235),
+                _ => Color.FromArgb(51, 65, 85)
+            };
+        });
+    }
+
+    private void StartQueueIfNeeded()
+    {
+        if (_queueRunning) return;
+        List<AccountRecord> accounts;
+        lock (_accLock) accounts = _accounts.Where(a => !string.IsNullOrEmpty(a.cookie)).ToList();
+        if (accounts.Count == 0) { MessageBox.Show(this, "请先添加至少一个夸克账号"); return; }
+
+        bool hasPending;
+        lock (_queueLock)
+            hasPending = _queue.Any(t => !t.IsCompleted);
+        if (!hasPending) { SetStatus("队列中没有待下载的任务"); return; }
+
+        _queueRunning = true;
+        _queueCts = new CancellationTokenSource();
+        var ct = _queueCts.Token;
+        _startQueueBtn.Enabled = false;
+        _stopQueueBtn.Enabled = true;
+
+        int maxParallel = (int)_parallelNum.Value;
+        int perAccConn = (int)_connNum.Value;
         double chunkMb = (double)_chunkNum.Value;
-        string pwdId = _sharePwdId, passcode = _sharePasscode, pdirFid = _sharePdirFid;
-        string fid = f.Fid;
-        long fileSize = f.Size;
-
-        _dlCts = new CancellationTokenSource();
-        var ct = _dlCts.Token;
-        _startBtn.Enabled = false;
-        _stopBtn.Enabled = true;
-        _progress.Value = 0;
-        SetStatus("正在为各账号申请加速令牌并取直链…");
 
         _ = Task.Run(async () =>
         {
             try
             {
+                // 1. 账号按 __uid 去重
                 var uniq = new Dictionary<string, AccountRecord>();
                 foreach (var a in accounts)
                 {
@@ -1011,135 +1142,264 @@ public class MainForm : Form
                         uniq[key] = a;
                 }
                 var uniqueAccs = uniq.Values.ToList();
-                Log($"参与下载的独立账号：{uniqueAccs.Count} 个");
+                Log($"启动多任务并发引擎：{uniqueAccs.Count} 个独立账号，同时下载 {maxParallel} 个文件，每号 {perAccConn} 线程");
 
-                var lanes = new List<DownloadLane>();
-                var laneLock = new object();
-                await Task.WhenAll(uniqueAccs.Select(async acc =>
+                // 2. 为每个账号缓存 (pwdId -> stoken) 与 (pwdId:pdirFid -> fid->shareFidToken) 避免批量文件重复刷列表！
+                var stokenCache = new ConcurrentDictionary<string, string>(); // accId:pwdId -> stoken
+                var dirCache = new ConcurrentDictionary<string, Dictionary<string, string>>(); // accId:pwdId:pdirFid -> (fid -> token)
+                var accCookieMap = new ConcurrentDictionary<string, string>();
+                var accLocks = new ConcurrentDictionary<string, SemaphoreSlim>();
+                foreach (var a in uniqueAccs)
                 {
-                    try
+                    accCookieMap[a.id] = a.cookie;
+                    accLocks[a.id] = new SemaphoreSlim(1, 1);
+                }
+
+                // 慢线路黑名单（批次内首次测速自动剔除）
+                var badAccountIds = new ConcurrentDictionary<string, bool>();
+                bool speedTested = false;
+                var testLock = new SemaphoreSlim(1, 1);
+
+                async Task<List<DownloadLane>> BuildLanesForTaskAsync(DownloadTaskItem task)
+                {
+                    var lanes = new ConcurrentBag<DownloadLane>();
+                    var activeAccs = uniqueAccs.Where(a => !badAccountIds.ContainsKey(a.id)).ToList();
+                    if (activeAccs.Count == 0) activeAccs = uniqueAccs;
+
+                    await Task.WhenAll(activeAccs.Select(async acc =>
                     {
-                        string ck = await QuarkApi.RefreshSessionAsync(acc.cookie, ct);
-                        var (stoken, ck2) = await QuarkApi.ShareTokenAsync(ck, pwdId, passcode, ct);
-                        var (files, ck3) = await QuarkApi.ShareDetailAsync(ck2, pwdId, stoken, pdirFid, ct);
-                        var target = files.FirstOrDefault(x => x.Fid == fid)
-                                     ?? throw new Exception("分享列表里找不到该文件");
-                        var (link, ck4) = await QuarkApi.ShareDownloadLinkAsync(ck3, pwdId, stoken, fid, target.ShareFidToken, ct);
-                        if (fileSize > 0 && link.Size > 0 && link.Size != fileSize)
-                            throw new Exception($"直链大小不一致：{link.Size} != {fileSize}");
-                        var lane = new DownloadLane
+                        var lck = accLocks[acc.id];
+                        await lck.WaitAsync(ct);
+                        try
                         {
-                            Name = string.IsNullOrEmpty(acc.nickname) ? acc.id : acc.nickname,
-                            Url = link.Url,
-                            Cookie = ck4,
-                            Ua = QuarkApi.ClientUa,
-                            Referer = "https://pan.quark.cn/"
-                        };
-                        lock (laneLock) lanes.Add(lane);
-                        lock (_accLock)
-                        {
-                            acc.cookie = ck4;
-                            acc.status = "ok";
-                            acc.last_check = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                            string ck = accCookieMap[acc.id];
+                            string stKey = $"{acc.id}:{task.PwdId}";
+                            if (!stokenCache.TryGetValue(stKey, out var stoken))
+                            {
+                                ck = await QuarkApi.RefreshSessionAsync(ck, ct);
+                                (stoken, ck) = await QuarkApi.ShareTokenAsync(ck, task.PwdId, task.Passcode, ct);
+                                stokenCache[stKey] = stoken;
+                            }
+
+                            string dirKey = $"{acc.id}:{task.PwdId}:{task.PdirFid}";
+                            if (!dirCache.TryGetValue(dirKey, out var fidMap))
+                            {
+                                var (files, ck2) = await QuarkApi.ShareDetailAsync(ck, task.PwdId, stoken, task.PdirFid, ct);
+                                ck = ck2;
+                                fidMap = files.ToDictionary(x => x.Fid, x => x.ShareFidToken);
+                                dirCache[dirKey] = fidMap;
+                            }
+
+                            if (!fidMap.TryGetValue(task.Fid, out var fidToken))
+                                throw new Exception("目录中未找到文件");
+
+                            var (link, ck3) = await QuarkApi.ShareDownloadLinkAsync(ck, task.PwdId, stoken, task.Fid, fidToken, ct);
+                            accCookieMap[acc.id] = ck3;
+                            lock (_accLock) { acc.cookie = ck3; acc.status = "ok"; acc.last_check = DateTimeOffset.UtcNow.ToUnixTimeSeconds(); }
+                            lanes.Add(new DownloadLane
+                            {
+                                Name = string.IsNullOrEmpty(acc.nickname) ? acc.id : acc.nickname,
+                                Url = link.Url,
+                                Cookie = ck3,
+                                Ua = QuarkApi.ClientUa,
+                                Referer = "https://pan.quark.cn/"
+                            });
                         }
-                        Log($"直链 OK：{lane.Name}");
-                    }
-                    catch (OperationCanceledException) { }
-                    catch (Exception ex)
+                        catch (OperationCanceledException) { }
+                        catch (Exception ex)
+                        {
+                            Log($"[取链失败] {task.FileName} / {acc.nickname}: {ex.Message}");
+                        }
+                        finally { lck.Release(); }
+                    }));
+
+                    var list = lanes.ToList();
+                    // 仅对本批次首个 >= 2 MiB 的文件执行一次 1 MiB 线路测速，剔除被限速的慢号
+                    if (!speedTested && list.Count > 1 && task.TotalBytes >= 2 * 1024 * 1024)
                     {
-                        Log($"直链失败：{acc.nickname} — {ex.Message}");
+                        await testLock.WaitAsync(ct);
+                        try
+                        {
+                            if (!speedTested)
+                            {
+                                speedTested = true;
+                                Log("对多账号线路执行 1 MiB 测速优选…");
+                                var scored = await Task.WhenAll(list.Select(async l =>
+                                {
+                                    var (code, sz, spd) = await DownloadEngine.MeasureLaneAsync(l, ct);
+                                    Log($"[测速] {l.Name}  {spd / 1024:F0} KiB/s (HTTP {code})");
+                                    return (lane: l, code, sz, spd);
+                                }));
+                                var good = scored.Where(x => x.code == "206" && x.sz > 0).ToList();
+                                if (good.Count > 0)
+                                {
+                                    var kept = good.Where(x => x.spd >= 50 * 1024).Select(x => x.lane).ToList();
+                                    if (kept.Count > 0 && kept.Count < list.Count)
+                                    {
+                                        var keptNames = kept.Select(k => k.Name).ToHashSet();
+                                        foreach (var a in uniqueAccs)
+                                            if (!keptNames.Contains(a.nickname)) badAccountIds[a.id] = true;
+                                        Log($"已自动剔除 {list.Count - kept.Count} 条慢线路，保留 {kept.Count} 条高速线路！");
+                                        list = kept;
+                                    }
+                                }
+                            }
+                        }
+                        finally { testLock.Release(); }
                     }
-                }));
+                    return list;
+                }
+
+                // 3. 多任务并行消费队列（支持动态新加入的任务！）
+                using var taskSem = new SemaphoreSlim(Math.Max(1, maxParallel));
+                var runningTasks = new List<Task>();
+
+                while (!ct.IsCancellationRequested)
+                {
+                    DownloadTaskItem? next = null;
+                    lock (_queueLock)
+                    {
+                        next = _queue.FirstOrDefault(t => t.Status is "排队中" or "⏸ 已停止");
+                        if (next != null) next.Status = "取直链";
+                    }
+                    if (next == null) break;
+
+                    UpdateQueueRowUi(next);
+                    await taskSem.WaitAsync(ct);
+                    var taskItem = next;
+                    runningTasks.Add(Task.Run(async () =>
+                    {
+                        try
+                        {
+                            var lanes = await BuildLanesForTaskAsync(taskItem);
+                            if (lanes.Count == 0) throw new Exception("没有可用账号直链");
+                            // 合理分配每任务并发数，防止多任务叠加把总并发撑爆
+                            int totalBudget = Math.Max(1, perAccConn * lanes.Count);
+                            int perFileConn = Math.Max(2, totalBudget / Math.Min(maxParallel, 2));
+                            await DownloadEngine.DownloadFileAsync(
+                                taskItem, lanes, perFileConn, chunkMb,
+                                Log,
+                                UpdateQueueRowUi,
+                                delta => Interlocked.Add(ref _windowBytes, delta),
+                                ct);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            taskItem.Status = "⏸ 已停止";
+                            taskItem.SpeedBps = 0;
+                            UpdateQueueRowUi(taskItem);
+                        }
+                        catch (Exception ex)
+                        {
+                            taskItem.Status = "❌ 失败";
+                            taskItem.ErrorMsg = ex.Message;
+                            taskItem.SpeedBps = 0;
+                            UpdateQueueRowUi(taskItem);
+                            Log($"[失败] {taskItem.RelativePath} — {ex.Message}");
+                        }
+                        finally
+                        {
+                            taskSem.Release();
+                        }
+                    }, ct));
+                }
+
+                await Task.WhenAll(runningTasks);
                 SaveAccounts();
                 RenderAccounts();
-
-                if (lanes.Count == 0)
-                {
-                    Log("没有可用线路，下载未启动");
-                    FinishDownload(false);
-                    return;
-                }
-
-                if (lanes.Count > 1)
-                {
-                    Log("对各线路做 1 MiB 测速…");
-                    var scored = await Task.WhenAll(lanes.Select(async l =>
-                    {
-                        var (code, sz, spd) = await DownloadEngine.MeasureLaneAsync(l, ct);
-                        Log($"线路测速：{l.Name}  {spd / 1024:F0} KiB/s  (HTTP {code})");
-                        return (lane: l, code, sz, spd);
-                    }));
-                    var good = scored.Where(x => x.code == "206" && x.sz > 0).ToList();
-                    if (good.Count > 0)
-                    {
-                        double top = good.Max(x => x.spd);
-                        var kept = good.Where(x => x.spd >= 50 * 1024).Select(x => x.lane).ToList();
-                        if (kept.Count == 0) kept = good.Where(x => x.spd >= top * 0.5).Select(x => x.lane).ToList();
-                        if (kept.Count == 0) kept = [good.OrderByDescending(x => x.spd).First().lane];
-                        int dropped = lanes.Count - kept.Count;
-                        if (dropped > 0)
-                            Log($"跳过 {dropped} 条慢线路（阈值 50 KiB/s，最快 {top / 1024:F0} KiB/s）");
-                        lanes = kept;
-                    }
-                }
-
-                int totalConn = Math.Max(1, per * lanes.Count);
-                SetStatus($"下载中（{lanes.Count} 个账号，{totalConn} 并发）");
-                await DownloadEngine.RunAsync(
-                    lanes, outPath, totalConn, chunkMb,
-                    Log,
-                    (pct, spd) => Ui(() =>
-                    {
-                        _progress.Value = Math.Clamp((int)(pct * 10), 0, 1000);
-                        _statusLabel.Text = $"状态：下载中  {pct:F1}%  {spd}";
-                    }),
-                    ct);
-
-                FinishDownload(true);
+                Log("当前队列所有任务已处理完毕！");
             }
             catch (OperationCanceledException)
             {
-                Log("下载已停止（已完成分片已保留，下次开始自动续传）");
-                FinishDownload(false);
+                Log("已暂停全部任务（所有已完成分片已保留，随时可点“开始 / 继续队列”续传）");
             }
             catch (Exception ex)
             {
-                Log($"下载失败：{ex.Message}");
-                FinishDownload(false);
+                Log($"队列异常：{ex.Message}");
+            }
+            finally
+            {
+                Ui(() =>
+                {
+                    _queueRunning = false;
+                    _queueCts?.Dispose();
+                    _queueCts = null;
+                    _startQueueBtn.Enabled = true;
+                    _stopQueueBtn.Enabled = false;
+                    int done, fail, total;
+                    lock (_queueLock)
+                    {
+                        total = _queue.Count;
+                        done = _queue.Count(x => x.IsCompleted);
+                        fail = _queue.Count(x => x.Status == "❌ 失败");
+                    }
+                    SetStatus(fail > 0
+                        ? $"队列结束：完成 {done}/{total}，失败 {fail} 项（可点“重试失败项”）"
+                        : $"全部完成：{done}/{total} 个文件已保存到 {_outBox.Text}");
+                });
             }
         });
     }
 
-    private void FinishDownload(bool ok)
+    private void StopQueue()
     {
-        Ui(() =>
-        {
-            _dlCts?.Dispose();
-            _dlCts = null;
-            _startBtn.Enabled = true;
-            _stopBtn.Enabled = false;
-            if (ok) _progress.Value = 1000;
-            _statusLabel.Text = ok ? "状态：下载完成" : "状态：已停止/失败";
-        });
+        if (!_queueRunning || _queueCts == null) return;
+        Log("正在暂停全部下载任务…");
+        _queueCts.Cancel();
     }
 
-    private void StopDownload()
+    private void RetryFailed()
     {
-        if (_dlCts == null) return;
-        Log("正在停止下载（立即终止所有 curl 子进程）…");
-        _dlCts.Cancel();
+        int count = 0;
+        lock (_queueLock)
+        {
+            foreach (var t in _queue.Where(x => x.Status is "❌ 失败" or "⏸ 已停止"))
+            {
+                t.Status = "排队中";
+                t.ErrorMsg = "";
+                UpdateQueueRowUi(t);
+                count++;
+            }
+        }
+        if (count > 0)
+        {
+            Log($"已重置 {count} 个失败/暂停任务，重新开始下载");
+            StartQueueIfNeeded();
+        }
+    }
+
+    private void ClearQueue(bool onlyCompleted)
+    {
+        if (!onlyCompleted && _queueRunning)
+        {
+            MessageBox.Show(this, "请先点“暂停全部”再清空整个队列");
+            return;
+        }
+        lock (_queueLock)
+        {
+            var toRemove = onlyCompleted
+                ? _queue.Where(x => x.IsCompleted).ToList()
+                : _queue.ToList();
+            foreach (var item in toRemove)
+            {
+                _queue.Remove(item);
+                if (_queueRowMap.Remove(item.Id, out var row))
+                    _queueList.Items.Remove(row);
+            }
+        }
+        UpdateGlobalDashboard();
     }
 
     private void OnFormClosing(object? sender, FormClosingEventArgs e)
     {
-        if (_dlCts != null)
+        if (_queueRunning)
         {
-            if (MessageBox.Show(this, "下载还没完成，确定退出？", "提示", MessageBoxButtons.YesNo) != DialogResult.Yes)
+            if (MessageBox.Show(this, "队列还有正在下载的任务，确定退出？", "提示", MessageBoxButtons.YesNo) != DialogResult.Yes)
             {
                 e.Cancel = true;
                 return;
             }
-            _dlCts.Cancel();
+            _queueCts?.Cancel();
         }
         _ = CloseLoginBrowserAsync();
     }
