@@ -11,8 +11,10 @@ static class Program
             form.SelectPage(1);
         else if (args.Contains("--tab=queue"))
             form.SelectPage(2);
-        else if (args.Contains("--tab=settings"))
+        else if (args.Contains("--tab=files"))
             form.SelectPage(3);
+        else if (args.Contains("--tab=settings"))
+            form.SelectPage(4);
         if (args.Contains("--selftest"))
         {
             var timer = new System.Windows.Forms.Timer { Interval = 700 };

@@ -29,6 +29,37 @@ public static class Win11Mica
         catch { }
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct SHFILEOPSTRUCT
+    {
+        public IntPtr hwnd;
+        public uint wFunc;
+        public string pFrom;
+        public string? pTo;
+        public ushort fFlags;
+        public bool fAnyOperationsAborted;
+        public IntPtr hNameMappings;
+        public string? lpszProgressTitle;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHFileOperation(ref SHFILEOPSTRUCT FileOp);
+
+    public static bool MoveToRecycleBin(string path)
+    {
+        try
+        {
+            var op = new SHFILEOPSTRUCT
+            {
+                wFunc = 0x0003, // FO_DELETE
+                pFrom = path + "\0\0",
+                fFlags = 0x0040 | 0x0010 | 0x0004 // FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT
+            };
+            return SHFileOperation(ref op) == 0 && !op.fAnyOperationsAborted;
+        }
+        catch { return false; }
+    }
+
     public static GraphicsPath RoundedRect(RectangleF r, float radius)
     {
         var path = new GraphicsPath();
@@ -172,6 +203,50 @@ public static class Win11Mica
                 DrawVectorIcon(g, "folder", r, color, stroke);
                 g.DrawLine(pen, cx, cy - s * 0.02f, cx, cy + s * 0.18f);
                 g.DrawLine(pen, cx - s * 0.10f, cy + s * 0.08f, cx + s * 0.10f, cy + s * 0.08f);
+                break;
+            }
+            case "video":
+            {
+                var vr = new RectangleF(cx - s * 0.36f, cy - s * 0.28f, s * 0.72f, s * 0.56f);
+                using var vp = RoundedRect(vr, s * 0.12f);
+                g.DrawPath(pen, vp);
+                PointF[] tri =
+                [
+                    new(cx - s * 0.10f, cy - s * 0.14f),
+                    new(cx - s * 0.10f, cy + s * 0.14f),
+                    new(cx + s * 0.16f, cy)
+                ];
+                g.FillPolygon(brush, tri);
+                break;
+            }
+            case "image":
+            {
+                var ir = new RectangleF(cx - s * 0.34f, cy - s * 0.28f, s * 0.68f, s * 0.56f);
+                using var ip = RoundedRect(ir, s * 0.10f);
+                g.DrawPath(pen, ip);
+                g.FillEllipse(brush, cx - s * 0.18f, cy - s * 0.16f, s * 0.12f, s * 0.12f);
+                g.DrawLine(pen, cx - s * 0.24f, cy + s * 0.20f, cx - s * 0.04f, cy + s * 0.02f);
+                g.DrawLine(pen, cx - s * 0.04f, cy + s * 0.02f, cx + s * 0.10f, cy + s * 0.12f);
+                g.DrawLine(pen, cx + s * 0.10f, cy + s * 0.12f, cx + s * 0.24f, cy - s * 0.04f);
+                break;
+            }
+            case "audio":
+            {
+                g.DrawLine(pen, cx - s * 0.10f, cy + s * 0.18f, cx - s * 0.10f, cy - s * 0.24f);
+                g.DrawLine(pen, cx - s * 0.10f, cy - s * 0.24f, cx + s * 0.24f, cy - s * 0.32f);
+                g.DrawLine(pen, cx + s * 0.24f, cy - s * 0.32f, cx + s * 0.24f, cy + s * 0.10f);
+                g.FillEllipse(brush, cx - s * 0.28f, cy + s * 0.10f, s * 0.20f, s * 0.16f);
+                g.FillEllipse(brush, cx + s * 0.06f, cy + s * 0.02f, s * 0.20f, s * 0.16f);
+                break;
+            }
+            case "archive":
+            {
+                var ar = new RectangleF(cx - s * 0.32f, cy - s * 0.32f, s * 0.64f, s * 0.64f);
+                using var ap = RoundedRect(ar, s * 0.10f);
+                g.DrawPath(pen, ap);
+                g.DrawLine(pen, cx, cy - s * 0.30f, cx, cy + s * 0.30f);
+                g.DrawLine(pen, cx - s * 0.12f, cy - s * 0.12f, cx + s * 0.12f, cy - s * 0.12f);
+                g.DrawLine(pen, cx - s * 0.12f, cy + s * 0.06f, cx + s * 0.12f, cy + s * 0.06f);
                 break;
             }
         }

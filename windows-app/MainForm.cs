@@ -73,7 +73,22 @@ public class MainForm : Form
     private PillButton _stopQueueBtn = null!;
     private FlowLayoutPanel _queueCardsHost = null!;
 
-    // Page 3: 设置与日志
+    // Page 3: 本地文件管理系统
+    private string _localDir = "";
+    private string _localCategory = "all"; // all / video / image / archive / doc
+    private int _localSortMode = 0; // 0=时间↓ 1=大小↓ 2=名称↑
+    private readonly HashSet<string> _localCheckedPaths = new(StringComparer.OrdinalIgnoreCase);
+    private TextBox _localSearchBox = null!;
+    private Label _localDirTitle = null!;
+    private Label _localDirStats = null!;
+    private Label _localBreadcrumb = null!;
+    private FlowLayoutPanel _localCardsHost = null!;
+    private Label _localSelSummary = null!;
+    private PillButton _localSortBtn = null!;
+    private readonly Dictionary<string, PillButton> _localFilterBtns = [];
+    private bool _localAllChecked = false;
+
+    // Page 4: 设置与日志
     private TextBox _outBox = null!;
     private NumericUpDown _parallelNum = null!;
     private NumericUpDown _connNum = null!;
@@ -116,10 +131,13 @@ public class MainForm : Form
         ForeColor = TextPrimary;
         DoubleBuffered = true;
 
+        _localDir = _defaultOut;
+
         BuildUi();
         RenderAccounts();
         RenderFileCards();
         RenderQueueCards();
+        RenderLocalFiles();
         SelectPage(0);
 
         HandleCreated += (_, _) => Win11Mica.ApplyLightMica(this);
@@ -128,6 +146,7 @@ public class MainForm : Form
             ResizeHostCards(_fileCardsHost);
             ResizeHostCards(_accCardsHost);
             ResizeHostCards(_queueCardsHost);
+            ResizeHostCards(_localCardsHost);
         };
 
         _speedTimer = new System.Windows.Forms.Timer { Interval = 500 };
@@ -269,6 +288,7 @@ public class MainForm : Form
         if (index == 0) ResizeHostCards(_fileCardsHost);
         else if (index == 1) ResizeHostCards(_accCardsHost);
         else if (index == 2) ResizeHostCards(_queueCardsHost);
+        else if (index == 3) { RenderLocalFiles(); ResizeHostCards(_localCardsHost); }
     }
 
     private void BuildUi()
@@ -300,8 +320,9 @@ public class MainForm : Form
         var navParse = new NavRailItem("link", "解析");
         var navAcc = new NavRailItem("cloud", "账号");
         var navQueue = new NavRailItem("download", "下载");
+        var navFiles = new NavRailItem("folder", "文件");
         var navSet = new NavRailItem("settings", "设置");
-        _navItems = [navParse, navAcc, navQueue, navSet];
+        _navItems = [navParse, navAcc, navQueue, navFiles, navSet];
         for (int i = 0; i < _navItems.Length; i++)
         {
             int idx = i;
@@ -337,6 +358,7 @@ public class MainForm : Form
         {
             if (_currentPage == 1) await RefreshAccountsAsync();
             else if (_currentPage == 0 && _sharePwdId != null) await ParseShareAsync();
+            else if (_currentPage == 3) RenderLocalFiles();
             else UpdateGlobalDashboard();
         }, "刷新"));
         topTools.Controls.Add(MakeIconBtn("folderOpen", (_, _) => OpenOutDir(), "打开下载目录"));
@@ -355,8 +377,9 @@ public class MainForm : Form
         var pParse = BuildParsePage();
         var pAcc = BuildAccountsPage();
         var pQueue = BuildQueuePage();
+        var pFiles = BuildFilesPage();
         var pSet = BuildSettingsPage();
-        _pages = [pParse, pAcc, pQueue, pSet];
+        _pages = [pParse, pAcc, pQueue, pFiles, pSet];
         foreach (var p in _pages) { p.Dock = DockStyle.Fill; pageHost.Controls.Add(p); }
         mainCol.Controls.Add(pageHost, 0, 1);
 
@@ -649,7 +672,184 @@ public class MainForm : Form
         return page;
     }
 
-    // ==================== Page 3: 设置 & 实时日志 ====================
+    // ==================== Page 3: 本地文件管理系统 ====================
+    private Panel BuildFilesPage()
+    {
+        var page = new TableLayoutPanel
+        {
+            ColumnCount = 1,
+            RowCount = 6,
+            BackColor = BgCanvas,
+            Margin = Padding.Empty
+        };
+        page.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        page.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));  // 大标题
+        page.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));  // 搜索 + 分类筛选 + 排序
+        page.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));  // ← 当前目录 / 共 N 项 + 按钮
+        page.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));  // 蓝色路径面包屑
+        page.RowStyles.Add(new RowStyle(SizeType.Percent, 100));  // 圆角文件卡片列表
+        page.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));  // 底部批量管理操作栏
+
+        page.Controls.Add(new Label
+        {
+            Text = "本地文件",
+            Font = new Font("Microsoft YaHei UI", 20f, FontStyle.Bold),
+            ForeColor = TextPrimary,
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.BottomLeft,
+            Margin = new Padding(0, 0, 0, 4)
+        }, 0, 0);
+
+        // 搜索 & 分类筛选 & 排序栏
+        var filterCard = new SoftCard { Dock = DockStyle.Fill, FillColor = SurfaceSoft, CornerRadius = 14, Padding = new Padding(14, 7, 10, 7), Margin = new Padding(0, 4, 0, 4) };
+        var filterRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, BackColor = Color.Transparent };
+        filterRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        filterRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        filterRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        filterRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+        _localSearchBox = new TextBox
+        {
+            PlaceholderText = "搜索当前目录的已下载文件或文件夹…",
+            BorderStyle = BorderStyle.None,
+            BackColor = SurfaceSoft,
+            ForeColor = TextPrimary,
+            Font = new Font("Microsoft YaHei UI", 9.8f),
+            Anchor = AnchorStyles.Left | AnchorStyles.Right
+        };
+        _localSearchBox.TextChanged += (_, _) => RenderLocalFiles();
+        filterRow.Controls.Add(_localSearchBox, 0, 0);
+
+        var catFlow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Anchor = AnchorStyles.Right, BackColor = Color.Transparent, Margin = new Padding(6, 1, 6, 0) };
+        (string key, string label)[] cats = [("all", "全部"), ("video", "视频"), ("image", "图片"), ("archive", "压缩包"), ("doc", "文档")];
+        foreach (var (key, label) in cats)
+        {
+            string k = key;
+            var btn = MakePill(label, (_, _) => SetLocalCategory(k), k == "all" ? "primary" : "ghost", 54, 28);
+            btn.Margin = new Padding(0, 0, 5, 0);
+            _localFilterBtns[k] = btn;
+            catFlow.Controls.Add(btn);
+        }
+        filterRow.Controls.Add(catFlow, 1, 0);
+
+        _localSortBtn = MakePill("时间↓", (_, _) =>
+        {
+            _localSortMode = (_localSortMode + 1) % 3;
+            _localSortBtn.Text = _localSortMode switch { 0 => "时间↓", 1 => "大小↓", _ => "名称↑" };
+            _localSortBtn.Invalidate();
+            RenderLocalFiles();
+        }, "tonal", 66, 28);
+        _localSortBtn.Margin = new Padding(0, 1, 0, 0);
+        _localSortBtn.Anchor = AnchorStyles.Right;
+        filterRow.Controls.Add(_localSortBtn, 2, 0);
+
+        filterCard.Controls.Add(filterRow);
+        page.Controls.Add(filterCard, 0, 1);
+
+        // 目录标题条（← 目录名 / 共 N 项 · 大小 + 按钮）
+        var dirHeader = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, BackColor = BgCanvas, Margin = new Padding(0, 4, 0, 0) };
+        dirHeader.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        dirHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 40));
+        dirHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        dirHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+        var backBtn = MakeIconBtn("back", (_, _) => LocalGoUp(), "返回上一级目录");
+        backBtn.Margin = Padding.Empty;
+        backBtn.Anchor = AnchorStyles.Left;
+        dirHeader.Controls.Add(backBtn, 0, 0);
+
+        var dirInfo = new Panel { Dock = DockStyle.Fill, BackColor = BgCanvas };
+        _localDirTitle = new Label
+        {
+            Text = "夸克下载目录",
+            Font = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Regular),
+            ForeColor = TextPrimary,
+            Location = new Point(2, 2),
+            AutoSize = true
+        };
+        _localDirStats = new Label
+        {
+            Text = "共 0 项",
+            Font = new Font("Microsoft YaHei UI", 8.5f),
+            ForeColor = TextMuted,
+            Location = new Point(2, 23),
+            AutoSize = true
+        };
+        dirInfo.Controls.AddRange([_localDirTitle, _localDirStats]);
+        dirHeader.Controls.Add(dirInfo, 1, 0);
+
+        var dirBtns = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Anchor = AnchorStyles.Right, BackColor = BgCanvas, Margin = Padding.Empty };
+        var bNewDir = MakePill("＋ 新建文件夹", (_, _) => CreateLocalFolder(), "tonal", 108, 30);
+        bNewDir.Margin = new Padding(0, 4, 6, 0);
+        var bAll = MakePill("全选", (_, _) =>
+        {
+            _localAllChecked = !_localAllChecked;
+            SetLocalAllChecks(_localAllChecked);
+        }, "ghost", 60, 30);
+        bAll.Margin = new Padding(0, 4, 6, 0);
+        var bOpenSys = MakePill("资源管理器", (_, _) => OpenLocalCurrentDir(), "ghost", 94, 30);
+        bOpenSys.Margin = new Padding(0, 4, 0, 0);
+        dirBtns.Controls.AddRange([bNewDir, bAll, bOpenSys]);
+        dirHeader.Controls.Add(dirBtns, 2, 0);
+        page.Controls.Add(dirHeader, 0, 2);
+
+        _localBreadcrumb = new Label
+        {
+            Text = "📁 " + _defaultOut,
+            Font = new Font("Microsoft YaHei UI", 9.0f),
+            ForeColor = AccentBlue,
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            Padding = new Padding(4, 0, 0, 0),
+            UseMnemonic = false
+        };
+        page.Controls.Add(_localBreadcrumb, 0, 3);
+
+        _localCardsHost = MakeCardListHost();
+        page.Controls.Add(_localCardsHost, 0, 4);
+
+        // 底部批量管理操作条
+        var bottomBar = new SoftCard { Dock = DockStyle.Fill, FillColor = SurfaceSoft, CornerRadius = 14, Padding = new Padding(14, 8, 12, 8), Margin = new Padding(0, 4, 0, 0) };
+        var botRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 1, BackColor = Color.Transparent };
+        botRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        botRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        botRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        botRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        botRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+        _localSelSummary = new Label
+        {
+            Text = "点击文件直接打开，点击文件夹进入，右键或勾选可重命名 / 移至回收站",
+            ForeColor = TextMuted,
+            Font = new Font("Microsoft YaHei UI", 8.8f),
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            AutoEllipsis = true,
+            UseMnemonic = false
+        };
+        botRow.Controls.Add(_localSelSummary, 0, 0);
+
+        var bRename = MakePill("重命名", (_, _) => RenameSelectedLocal(), "ghost", 76, 32);
+        bRename.Margin = new Padding(6, 0, 6, 0);
+        bRename.Anchor = AnchorStyles.Right;
+        botRow.Controls.Add(bRename, 1, 0);
+
+        var bReveal = MakePill("定位文件", (_, _) => RevealSelectedLocal(), "tonal", 86, 32);
+        bReveal.Margin = new Padding(0, 0, 6, 0);
+        bReveal.Anchor = AnchorStyles.Right;
+        botRow.Controls.Add(bReveal, 2, 0);
+
+        var bDel = MakePill("移至回收站", (_, _) => DeleteSelectedLocal(), "danger", 96, 32);
+        bDel.Margin = Padding.Empty;
+        bDel.Anchor = AnchorStyles.Right;
+        botRow.Controls.Add(bDel, 3, 0);
+
+        bottomBar.Controls.Add(botRow);
+        page.Controls.Add(bottomBar, 0, 5);
+        return page;
+    }
+
+    // ==================== Page 4: 设置 & 实时日志 ====================
     private Panel BuildSettingsPage()
     {
         var page = new TableLayoutPanel { ColumnCount = 1, RowCount = 4, BackColor = BgCanvas };
@@ -1049,10 +1249,411 @@ public class MainForm : Form
         });
     }
 
+    // ==================== 本地文件管理系统逻辑 ====================
+    private static string SanitizeLocalName(string name)
+    {
+        foreach (char c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
+        return name.Trim().TrimEnd('.');
+    }
+
+    private string GetDownloadRoot()
+    {
+        string r = string.IsNullOrWhiteSpace(_outBox?.Text) ? _defaultOut : _outBox.Text.Trim();
+        try { Directory.CreateDirectory(r); } catch { }
+        return r;
+    }
+
+    private static (string icon, Color circleBg, Color iconColor, string category) ClassifyLocalFile(string path, bool isDir)
+    {
+        if (isDir) return ("folder", Color.FromArgb(220, 230, 250), Color.FromArgb(30, 41, 59), "dir");
+        string ext = Path.GetExtension(path).ToLowerInvariant();
+        if (ext is ".mp4" or ".mkv" or ".avi" or ".mov" or ".flv" or ".wmv" or ".webm" or ".m4v" or ".ts")
+            return ("video", Color.FromArgb(252, 231, 243), Color.FromArgb(190, 24, 93), "video");
+        if (ext is ".jpg" or ".jpeg" or ".png" or ".webp" or ".gif" or ".bmp" or ".svg" or ".heic")
+            return ("image", Color.FromArgb(220, 252, 231), Color.FromArgb(21, 128, 61), "image");
+        if (ext is ".zip" or ".rar" or ".7z" or ".tar" or ".gz" or ".bz2" or ".xz" or ".iso")
+            return ("archive", Color.FromArgb(254, 243, 199), Color.FromArgb(180, 83, 9), "archive");
+        if (ext is ".mp3" or ".flac" or ".wav" or ".m4a" or ".aac" or ".ogg" or ".opus")
+            return ("audio", Color.FromArgb(237, 233, 254), Color.FromArgb(109, 40, 217), "audio");
+        if (ext is ".pdf" or ".doc" or ".docx" or ".xls" or ".xlsx" or ".ppt" or ".pptx" or ".txt" or ".md" or ".csv" or ".epub")
+            return ("file", Color.FromArgb(224, 242, 254), Color.FromArgb(3, 105, 161), "doc");
+        return ("file", Color.FromArgb(230, 233, 240), Color.FromArgb(71, 85, 105), "other");
+    }
+
+    private void SetLocalCategory(string cat)
+    {
+        _localCategory = cat;
+        foreach (var kv in _localFilterBtns)
+        {
+            kv.Value.ButtonStyle = kv.Key == cat ? "primary" : "ghost";
+            kv.Value.Invalidate();
+        }
+        RenderLocalFiles();
+    }
+
+    private void RenderLocalFiles()
+    {
+        Ui(() =>
+        {
+            string root = GetDownloadRoot();
+            if (string.IsNullOrWhiteSpace(_localDir) || !Directory.Exists(_localDir))
+                _localDir = root;
+
+            _localCheckedPaths.Clear();
+            _localAllChecked = false;
+
+            string kw = (_localSearchBox?.Text ?? "").Trim();
+            var di = new DirectoryInfo(_localDir);
+
+            List<DirectoryInfo> dirs = [];
+            List<FileInfo> files = [];
+            try
+            {
+                foreach (var d in di.GetDirectories())
+                {
+                    if (d.Name.StartsWith(".")) continue;
+                    if (!string.IsNullOrEmpty(kw) && !d.Name.Contains(kw, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (_localCategory != "all") continue;
+                    dirs.Add(d);
+                }
+                foreach (var f in di.GetFiles())
+                {
+                    if (f.Name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) || f.Name.Contains(".part", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!string.IsNullOrEmpty(kw) && !f.Name.Contains(kw, StringComparison.OrdinalIgnoreCase)) continue;
+                    var (_, _, _, cat) = ClassifyLocalFile(f.FullName, false);
+                    if (_localCategory != "all" && cat != _localCategory) continue;
+                    files.Add(f);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"读取本地目录失败：{ex.Message}");
+            }
+
+            dirs = _localSortMode switch
+            {
+                0 => dirs.OrderByDescending(x => x.LastWriteTime).ToList(),
+                _ => dirs.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase).ToList()
+            };
+            files = _localSortMode switch
+            {
+                0 => files.OrderByDescending(x => x.LastWriteTime).ToList(),
+                1 => files.OrderByDescending(x => x.Length).ToList(),
+                _ => files.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase).ToList()
+            };
+
+            long totalBytes = files.Sum(x => x.Length);
+            int totalCount = dirs.Count + files.Count;
+            _localDirTitle.Text = string.Equals(_localDir.TrimEnd('\\'), root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)
+                ? "已下载文件"
+                : di.Name;
+            _localDirStats.Text = $"共 {totalCount} 项（{dirs.Count} 文件夹 · {files.Count} 文件 · 占用 {DownloadEngine.HumanSize(totalBytes)}）";
+            _localBreadcrumb.Text = "📁 " + _localDir.Replace("\\", " / ");
+
+            _localCardsHost.SuspendLayout();
+            _localCardsHost.Controls.Clear();
+
+            if (totalCount == 0)
+            {
+                var empty = new MaterialRowCard
+                {
+                    TitleText = string.IsNullOrEmpty(kw) && _localCategory == "all" ? "当前目录暂无已下载文件" : "没有找到匹配的文件",
+                    SubText = string.IsNullOrEmpty(kw) && _localCategory == "all"
+                        ? $"下载完成的文件会自动保存到 {_localDir}，并显示在这里方便打开、重命名和管理"
+                        : "试试清空搜索关键词或切换左侧“全部”分类",
+                    IconName = "folder",
+                    IconCircleBg = Color.FromArgb(220, 230, 250),
+                    IconColor = AccentBlue,
+                    ActionButtonText = string.IsNullOrEmpty(kw) && _localCategory == "all" ? "去解析下载" : "重置筛选"
+                };
+                empty.ActionClick += (_, _) =>
+                {
+                    if (string.IsNullOrEmpty(kw) && _localCategory == "all") SelectPage(0);
+                    else { if (_localSearchBox != null) _localSearchBox.Text = ""; SetLocalCategory("all"); }
+                };
+                _localCardsHost.Controls.Add(empty);
+            }
+            else
+            {
+                foreach (var d in dirs)
+                {
+                    var dirInfo = d;
+                    int subCount = 0;
+                    try { subCount = dirInfo.GetFileSystemInfos().Length; } catch { }
+                    var card = new MaterialRowCard
+                    {
+                        TitleText = dirInfo.Name,
+                        SubText = $"文件夹 · {subCount} 项 · {dirInfo.LastWriteTime:yyyy-MM-dd HH:mm}",
+                        IconName = "folder",
+                        IconCircleBg = Color.FromArgb(220, 230, 250),
+                        IconColor = Color.FromArgb(30, 41, 59),
+                        ShowCheckBox = true,
+                        ShowChevron = true,
+                        ActionButtonText = "打开",
+                        Tag = dirInfo.FullName
+                    };
+                    AttachLocalCardEvents(card, dirInfo.FullName, true);
+                    _localCardsHost.Controls.Add(card);
+                }
+
+                foreach (var f in files)
+                {
+                    var fi = f;
+                    var (icon, cbg, ic, _) = ClassifyLocalFile(fi.FullName, false);
+                    var card = new MaterialRowCard
+                    {
+                        TitleText = fi.Name,
+                        SubText = $"{DownloadEngine.HumanSize(fi.Length)} · {fi.LastWriteTime:yyyy-MM-dd HH:mm}",
+                        IconName = icon,
+                        IconCircleBg = cbg,
+                        IconColor = ic,
+                        ShowCheckBox = true,
+                        ShowChevron = false,
+                        ActionButtonText = "打开",
+                        Tag = fi.FullName
+                    };
+                    AttachLocalCardEvents(card, fi.FullName, false);
+                    _localCardsHost.Controls.Add(card);
+                }
+            }
+
+            _localCardsHost.ResumeLayout(true);
+            ResizeHostCards(_localCardsHost);
+            UpdateLocalSelSummary();
+        });
+    }
+
+    private void AttachLocalCardEvents(MaterialRowCard card, string fullPath, bool isDir)
+    {
+        card.CheckedChanged += (_, _) =>
+        {
+            if (card.IsChecked) _localCheckedPaths.Add(fullPath);
+            else _localCheckedPaths.Remove(fullPath);
+            UpdateLocalSelSummary();
+        };
+        card.RowPrimaryClick += (_, _) =>
+        {
+            if (isDir) { _localDir = fullPath; RenderLocalFiles(); }
+            else OpenLocalItem(fullPath);
+        };
+        card.ActionClick += (_, _) =>
+        {
+            if (isDir) { _localDir = fullPath; RenderLocalFiles(); }
+            else OpenLocalItem(fullPath);
+        };
+
+        var menu = new ContextMenuStrip();
+        menu.Items.Add(isDir ? "进入文件夹" : "用默认程序打开", null, (_, _) =>
+        {
+            if (isDir) { _localDir = fullPath; RenderLocalFiles(); }
+            else OpenLocalItem(fullPath);
+        });
+        menu.Items.Add("在资源管理器中定位", null, (_, _) => RevealInExplorer(fullPath));
+        menu.Items.Add("重命名", null, (_, _) => RenameLocalItem(fullPath));
+        menu.Items.Add("复制完整路径", null, (_, _) => { try { Clipboard.SetText(fullPath); Log($"已复制路径：{fullPath}"); } catch { } });
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("移至回收站", null, (_, _) => DeleteLocalItems([fullPath]));
+        card.ContextMenuStrip = menu;
+    }
+
+    private void OpenLocalItem(string fullPath)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(fullPath) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"无法打开该文件：{ex.Message}", "打开失败");
+        }
+    }
+
+    private static void RevealInExplorer(string fullPath)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{fullPath}\"") { UseShellExecute = true });
+        }
+        catch { }
+    }
+
+    private void LocalGoUp()
+    {
+        string root = GetDownloadRoot().TrimEnd('\\');
+        string cur = _localDir.TrimEnd('\\');
+        if (string.Equals(cur, root, StringComparison.OrdinalIgnoreCase)) return;
+        var parent = Directory.GetParent(cur);
+        if (parent != null && parent.Exists)
+        {
+            _localDir = parent.FullName;
+            RenderLocalFiles();
+        }
+    }
+
+    private void OpenLocalCurrentDir()
+    {
+        string dir = Directory.Exists(_localDir) ? _localDir : GetDownloadRoot();
+        Directory.CreateDirectory(dir);
+        Process.Start(new ProcessStartInfo("explorer.exe", dir) { UseShellExecute = true });
+    }
+
+    private void SetLocalAllChecks(bool check)
+    {
+        _localCheckedPaths.Clear();
+        foreach (Control c in _localCardsHost.Controls)
+        {
+            if (c is MaterialRowCard card && card.Tag is string path)
+            {
+                card.IsChecked = check;
+                if (check) _localCheckedPaths.Add(path);
+            }
+        }
+        UpdateLocalSelSummary();
+    }
+
+    private void UpdateLocalSelSummary()
+    {
+        if (_localCheckedPaths.Count == 0)
+        {
+            _localSelSummary.Text = "点击文件直接打开，点击文件夹进入，右键或勾选可重命名 / 移至回收站";
+            return;
+        }
+        long bytes = 0;
+        int dirs = 0, files = 0;
+        foreach (var p in _localCheckedPaths)
+        {
+            if (Directory.Exists(p)) dirs++;
+            else if (File.Exists(p)) { files++; try { bytes += new FileInfo(p).Length; } catch { } }
+        }
+        _localSelSummary.Text = dirs > 0
+            ? $"已选 {dirs} 个文件夹 + {files} 个文件（共 {DownloadEngine.HumanSize(bytes)}）"
+            : $"已选 {files} 个文件 · 共 {DownloadEngine.HumanSize(bytes)}";
+    }
+
+    private string? PromptTextDialog(string title, string label, string initialValue)
+    {
+        using var dlg = new Form
+        {
+            Text = title, Size = new Size(460, 175), StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
+            Font = Font, BackColor = BgCanvas, ForeColor = TextPrimary, Padding = new Padding(16)
+        };
+        dlg.HandleCreated += (_, _) => Win11Mica.ApplyLightMica(dlg);
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, BackColor = BgCanvas };
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        layout.Controls.Add(new Label { Text = label, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft }, 0, 0);
+        var txt = new TextBox { Text = initialValue, Dock = DockStyle.Fill, BackColor = Color.White, Margin = new Padding(0, 4, 0, 4) };
+        layout.Controls.Add(txt, 0, 1);
+
+        string? result = null;
+        var btnRow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false, Padding = new Padding(0, 8, 0, 0) };
+        var cancel = MakePill("取消", (_, _) => dlg.Close(), "ghost", 76, 32);
+        cancel.Margin = Padding.Empty;
+        var ok = MakePill("确定", (_, _) => { result = txt.Text.Trim(); dlg.DialogResult = DialogResult.OK; dlg.Close(); }, "primary", 76, 32);
+        ok.Margin = new Padding(0, 0, 8, 0);
+        btnRow.Controls.AddRange([cancel, ok]);
+        layout.Controls.Add(btnRow, 0, 2);
+
+        dlg.Controls.Add(layout);
+        txt.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { result = txt.Text.Trim(); dlg.DialogResult = DialogResult.OK; dlg.Close(); } };
+        return dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(result) ? result : null;
+    }
+
+    private void CreateLocalFolder()
+    {
+        string? name = PromptTextDialog("新建文件夹", "请输入新文件夹名称：", "新建文件夹");
+        if (string.IsNullOrWhiteSpace(name)) return;
+        string safe = SanitizeLocalName(name);
+        if (string.IsNullOrWhiteSpace(safe)) return;
+        string target = Path.Combine(_localDir, safe);
+        try
+        {
+            Directory.CreateDirectory(target);
+            Log($"已新建文件夹：{target}");
+            RenderLocalFiles();
+        }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "新建失败"); }
+    }
+
+    private void RenameSelectedLocal()
+    {
+        if (_localCheckedPaths.Count != 1)
+        {
+            MessageBox.Show(this, "请勾选 1 个文件或文件夹后再点重命名（也可以直接右键单个项目重命名）", "提示");
+            return;
+        }
+        RenameLocalItem(_localCheckedPaths.First());
+    }
+
+    private void RenameLocalItem(string fullPath)
+    {
+        bool isDir = Directory.Exists(fullPath);
+        string oldName = Path.GetFileName(fullPath);
+        string? newName = PromptTextDialog("重命名", $"输入新的{(isDir ? "文件夹" : "文件")}名称：", oldName);
+        if (string.IsNullOrWhiteSpace(newName) || newName == oldName) return;
+        string safe = SanitizeLocalName(newName);
+        if (string.IsNullOrWhiteSpace(safe)) return;
+        string parent = Path.GetDirectoryName(fullPath) ?? _localDir;
+        string dst = Path.Combine(parent, safe);
+        if (File.Exists(dst) || Directory.Exists(dst))
+        {
+            MessageBox.Show(this, "目标名称已存在，请换一个名字", "重命名失败");
+            return;
+        }
+        try
+        {
+            if (isDir) Directory.Move(fullPath, dst);
+            else File.Move(fullPath, dst);
+            Log($"已重命名：{oldName} -> {safe}");
+            RenderLocalFiles();
+        }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "重命名失败"); }
+    }
+
+    private void RevealSelectedLocal()
+    {
+        if (_localCheckedPaths.Count == 0) { OpenLocalCurrentDir(); return; }
+        RevealInExplorer(_localCheckedPaths.First());
+    }
+
+    private void DeleteSelectedLocal()
+    {
+        if (_localCheckedPaths.Count == 0)
+        {
+            MessageBox.Show(this, "请先勾选要删除的文件或文件夹", "提示");
+            return;
+        }
+        DeleteLocalItems(_localCheckedPaths.ToList());
+    }
+
+    private void DeleteLocalItems(List<string> paths)
+    {
+        string msg = paths.Count == 1
+            ? $"确定将“{Path.GetFileName(paths[0])}”移至系统回收站？（可在回收站恢复）"
+            : $"确定将选中的 {paths.Count} 个项目移至系统回收站？（可在回收站恢复）";
+        if (MessageBox.Show(this, msg, "确认删除", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+
+        int ok = 0;
+        foreach (var p in paths)
+        {
+            if (Win11Mica.MoveToRecycleBin(p)) ok++;
+        }
+        Log($"已将 {ok}/{paths.Count} 个项目移至回收站");
+        RenderLocalFiles();
+    }
+
     private void ChooseOut()
     {
         using var fbd = new FolderBrowserDialog { SelectedPath = _outBox.Text };
-        if (fbd.ShowDialog(this) == DialogResult.OK) _outBox.Text = fbd.SelectedPath;
+        if (fbd.ShowDialog(this) == DialogResult.OK)
+        {
+            _outBox.Text = fbd.SelectedPath;
+            _localDir = fbd.SelectedPath;
+            RenderLocalFiles();
+        }
     }
 
     private void OpenOutDir()

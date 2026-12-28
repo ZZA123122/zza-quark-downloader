@@ -3,17 +3,26 @@ package com.zza.quarkdownloader;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ContentUris;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.webkit.MimeTypeMap;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -28,8 +37,11 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -38,6 +50,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -82,10 +95,10 @@ public class MainActivity extends Activity {
     private final AtomicLong windowBytes = new AtomicLong(0);
     private double globalSpeedBps = 0;
 
-    // 底部 4 Tab 页面切换
-    private final View[] pages = new View[4];
-    private final TextView[] navIcons = new TextView[4];
-    private final TextView[] navLabels = new TextView[4];
+    // 底部 5 Tab 页面切换
+    private final View[] pages = new View[5];
+    private final TextView[] navIcons = new TextView[5];
+    private final TextView[] navLabels = new TextView[5];
     private TextView topSpeedPill;
 
     // Page 0: 解析浏览
@@ -112,7 +125,17 @@ public class MainActivity extends Activity {
     private TextView statusLabel;
     private LinearLayout queueContainer;
 
-    // Page 3: 设置与日志
+    // Page 3: 本地文件管理
+    private String localRelPath = ""; // 相对 Download/QuarkDownloader/ 的子目录，"" 为根
+    private String localCategory = "all";
+    private EditText localSearchInput;
+    private TextView localDirTitle;
+    private TextView localDirStats;
+    private TextView localPathLabel;
+    private LinearLayout localFilesContainer;
+    private final Map<String, Button> localCatBtns = new HashMap<>();
+
+    // Page 4: 设置与日志
     private EditText parallelInput;
     private EditText connInput;
     private EditText chunkInput;
@@ -150,9 +173,10 @@ public class MainActivity extends Activity {
         renderAccounts();
         renderFileRows();
         renderQueueList();
+        refreshLocalFiles();
         selectTab(0);
         ui.postDelayed(speedTick, 500);
-        log("ZZA夸克下载器 v3.2 就绪 · Material You 极简多任务并行引擎");
+        log("ZZA夸克下载器 v3.3 就绪 · 内置本地文件管理 + 多任务并行引擎");
     }
 
     @Override
@@ -271,12 +295,13 @@ public class MainActivity extends Activity {
         topBar.addView(topSpeedPill);
         root.addView(topBar);
 
-        // 主内容区（4 个 Tab 页面切换）
+        // 主内容区（5 个 Tab 页面切换）
         FrameLayout contentFrame = new FrameLayout(this);
         pages[0] = buildParsePage();
         pages[1] = buildAccountsPage();
         pages[2] = buildQueuePage();
-        pages[3] = buildSettingsPage();
+        pages[3] = buildLocalFilesPage();
+        pages[4] = buildSettingsPage();
         for (View p : pages) {
             contentFrame.addView(p, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
@@ -290,11 +315,11 @@ public class MainActivity extends Activity {
         LinearLayout bottomNav = new LinearLayout(this);
         bottomNav.setOrientation(LinearLayout.HORIZONTAL);
         bottomNav.setBackgroundColor(Color.parseColor("#F8FAFD"));
-        bottomNav.setPadding(dp(8), dp(8), dp(8), dp(8));
+        bottomNav.setPadding(dp(6), dp(8), dp(6), dp(8));
 
-        String[] icons = {"🔗", "☁", "⬇", "⚙"};
-        String[] labels = {"解析", "账号", "下载", "设置"};
-        for (int i = 0; i < 4; i++) {
+        String[] icons = {"🔗", "☁", "⬇", "📁", "⚙"};
+        String[] labels = {"解析", "账号", "下载", "文件", "设置"};
+        for (int i = 0; i < 5; i++) {
             final int idx = i;
             LinearLayout item = new LinearLayout(this);
             item.setOrientation(LinearLayout.VERTICAL);
@@ -303,15 +328,15 @@ public class MainActivity extends Activity {
 
             TextView ic = new TextView(this);
             ic.setText(icons[i]);
-            ic.setTextSize(16);
+            ic.setTextSize(15.5f);
             ic.setGravity(Gravity.CENTER);
             ic.setTextColor(COL_TEXT);
-            LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(dp(56), dp(30));
+            LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(dp(48), dp(28));
             item.addView(ic, icLp);
 
             TextView lb = new TextView(this);
             lb.setText(labels[i]);
-            lb.setTextSize(11.5f);
+            lb.setTextSize(11);
             lb.setGravity(Gravity.CENTER);
             lb.setPadding(0, dp(3), 0, 0);
             item.addView(lb);
@@ -326,13 +351,14 @@ public class MainActivity extends Activity {
     }
 
     private void selectTab(int idx) {
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             boolean active = (i == idx);
             pages[i].setVisibility(active ? View.VISIBLE : View.GONE);
-            navIcons[i].setBackground(active ? roundBg(COL_PILL_ACTIVE, 15, 0) : null);
+            navIcons[i].setBackground(active ? roundBg(COL_PILL_ACTIVE, 14, 0) : null);
             navLabels[i].setTypeface(null, active ? Typeface.BOLD : Typeface.NORMAL);
             navLabels[i].setTextColor(active ? COL_TEXT : COL_MUTED);
         }
+        if (idx == 3) refreshLocalFiles();
     }
 
     private ScrollView wrapScroll(LinearLayout body) {
@@ -545,7 +571,401 @@ public class MainActivity extends Activity {
         return wrapScroll(body);
     }
 
-    // ==================== Page 3: 设置与日志 ====================
+    // ==================== Page 3: 本地文件管理系统 ====================
+    private static class LocalFileEntry {
+        String name;
+        long size;
+        long modifiedMs;
+        boolean isDir;
+        String relSubDir; // for folders
+        Uri contentUri;   // API 29+ MediaStore Uri
+        File diskFile;    // API < 29 direct File
+        String fullDisplayPath;
+    }
+
+    private View buildLocalFilesPage() {
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.addView(makePageTitle("本地文件"));
+
+        // 搜索 + 分类筛选卡片
+        LinearLayout filterCard = new LinearLayout(this);
+        filterCard.setOrientation(LinearLayout.VERTICAL);
+        filterCard.setBackground(roundBg(COL_CARD, 16, 0));
+        filterCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        localSearchInput = new EditText(this);
+        localSearchInput.setHint("搜索已下载的文件名…");
+        localSearchInput.setHintTextColor(COL_MUTED);
+        localSearchInput.setTextColor(COL_TEXT);
+        localSearchInput.setTextSize(13.5f);
+        localSearchInput.setBackground(roundBg(Color.WHITE, 10, Color.parseColor("#E2E8F0")));
+        localSearchInput.setPadding(dp(12), dp(8), dp(12), dp(8));
+        localSearchInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) { refreshLocalFiles(); }
+        });
+        filterCard.addView(localSearchInput);
+
+        LinearLayout catRow = new LinearLayout(this);
+        catRow.setOrientation(LinearLayout.HORIZONTAL);
+        catRow.setPadding(0, dp(8), 0, 0);
+        String[][] cats = {{"all", "全部"}, {"video", "视频"}, {"image", "图片"}, {"archive", "压缩包"}, {"doc", "文档"}};
+        for (int i = 0; i < cats.length; i++) {
+            final String k = cats[i][0];
+            Button b = makePill(cats[i][1], "all".equals(k) ? "primary" : "ghost", v -> setLocalCat(k));
+            b.setPadding(dp(6), dp(4), dp(6), dp(4));
+            b.setMinHeight(dp(30));
+            b.setMinimumHeight(dp(30));
+            b.setTextSize(11.5f);
+            localCatBtns.put(k, b);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i < cats.length - 1) lp.rightMargin = dp(5);
+            catRow.addView(b, lp);
+        }
+        filterCard.addView(catRow);
+        body.addView(filterCard);
+
+        // 目录头栏（← 已下载文件 / 共 N 项 + 刷新）
+        LinearLayout dirBar = new LinearLayout(this);
+        dirBar.setOrientation(LinearLayout.HORIZONTAL);
+        dirBar.setGravity(Gravity.CENTER_VERTICAL);
+        dirBar.setPadding(0, dp(12), 0, dp(4));
+
+        Button backBtn = makePill("←", "ghost", v -> {
+            if (!localRelPath.isEmpty()) {
+                int idx = localRelPath.lastIndexOf('/');
+                localRelPath = idx > 0 ? localRelPath.substring(0, idx) : "";
+                refreshLocalFiles();
+            }
+        });
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(40), dp(36));
+        blp.rightMargin = dp(10);
+        dirBar.addView(backBtn, blp);
+
+        LinearLayout dirInfo = new LinearLayout(this);
+        dirInfo.setOrientation(LinearLayout.VERTICAL);
+        localDirTitle = new TextView(this);
+        localDirTitle.setText("已下载文件");
+        localDirTitle.setTextSize(15);
+        localDirTitle.setTypeface(null, Typeface.BOLD);
+        localDirTitle.setTextColor(COL_TEXT);
+        localDirStats = new TextView(this);
+        localDirStats.setText("共 0 项");
+        localDirStats.setTextSize(12);
+        localDirStats.setTextColor(COL_MUTED);
+        dirInfo.addView(localDirTitle);
+        dirInfo.addView(localDirStats);
+        dirBar.addView(dirInfo, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        dirBar.addView(makePill("刷新", "tonal", v -> refreshLocalFiles()));
+        body.addView(dirBar);
+
+        localPathLabel = new TextView(this);
+        localPathLabel.setText("📁 Download / QuarkDownloader");
+        localPathLabel.setTextSize(12.5f);
+        localPathLabel.setTextColor(COL_BLUE_TEXT);
+        localPathLabel.setPadding(dp(2), dp(2), 0, dp(10));
+        body.addView(localPathLabel);
+
+        localFilesContainer = new LinearLayout(this);
+        localFilesContainer.setOrientation(LinearLayout.VERTICAL);
+        body.addView(localFilesContainer);
+
+        return wrapScroll(body);
+    }
+
+    private void setLocalCat(String cat) {
+        localCategory = cat;
+        for (Map.Entry<String, Button> e : localCatBtns.entrySet()) {
+            boolean active = e.getKey().equals(cat);
+            e.getValue().setTextColor(active ? Color.WHITE : Color.parseColor("#334155"));
+            e.getValue().setBackground(roundBg(active ? COL_PRIMARY : Color.WHITE, 11, active ? 0 : Color.parseColor("#E2E8F0")));
+        }
+        refreshLocalFiles();
+    }
+
+    private static String classifyAndroidFile(String name) {
+        int dot = name.lastIndexOf('.');
+        String ext = dot >= 0 ? name.substring(dot).toLowerCase(Locale.US) : "";
+        if (ext.equals(".mp4") || ext.equals(".mkv") || ext.equals(".avi") || ext.equals(".mov") || ext.equals(".flv") || ext.equals(".webm")) return "video";
+        if (ext.equals(".jpg") || ext.equals(".jpeg") || ext.equals(".png") || ext.equals(".webp") || ext.equals(".gif") || ext.equals(".bmp")) return "image";
+        if (ext.equals(".zip") || ext.equals(".rar") || ext.equals(".7z") || ext.equals(".tar") || ext.equals(".gz")) return "archive";
+        if (ext.equals(".pdf") || ext.equals(".doc") || ext.equals(".docx") || ext.equals(".xls") || ext.equals(".xlsx") || ext.equals(".txt") || ext.equals(".md")) return "doc";
+        return "other";
+    }
+
+    private void refreshLocalFiles() {
+        final String kw = localSearchInput != null ? localSearchInput.getText().toString().trim().toLowerCase(Locale.US) : "";
+        final String curRel = localRelPath;
+        final String cat = localCategory;
+
+        bg.submit(() -> {
+            List<LocalFileEntry> dirs = new ArrayList<>();
+            List<LocalFileEntry> files = new ArrayList<>();
+
+            if (Build.VERSION.SDK_INT >= 29) {
+                String basePrefix = Environment.DIRECTORY_DOWNLOADS + "/QuarkDownloader";
+                String curPrefix = curRel.isEmpty() ? (basePrefix + "/") : (basePrefix + "/" + curRel + "/");
+                Set<String> childDirs = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+                String[] proj = {
+                        MediaStore.Downloads._ID,
+                        MediaStore.Downloads.DISPLAY_NAME,
+                        MediaStore.Downloads.SIZE,
+                        MediaStore.Downloads.DATE_MODIFIED,
+                        MediaStore.Downloads.RELATIVE_PATH
+                };
+                try (Cursor c = getContentResolver().query(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        proj,
+                        MediaStore.Downloads.RELATIVE_PATH + " LIKE ?",
+                        new String[]{basePrefix + "%"},
+                        MediaStore.Downloads.DATE_MODIFIED + " DESC")) {
+                    if (c != null) {
+                        while (c.moveToNext()) {
+                            long id = c.getLong(0);
+                            String name = c.getString(1);
+                            long size = c.getLong(2);
+                            long modMs = c.getLong(3) * 1000L;
+                            String rp = c.getString(4);
+                            if (name == null || rp == null) continue;
+                            if (!rp.endsWith("/")) rp = rp + "/";
+                            if (!rp.startsWith(curPrefix)) continue;
+
+                            String rest = rp.substring(curPrefix.length());
+                            if (rest.isEmpty()) {
+                                if (!kw.isEmpty() && !name.toLowerCase(Locale.US).contains(kw)) continue;
+                                if (!"all".equals(cat) && !classifyAndroidFile(name).equals(cat)) continue;
+                                LocalFileEntry e = new LocalFileEntry();
+                                e.name = name;
+                                e.size = size;
+                                e.modifiedMs = modMs;
+                                e.isDir = false;
+                                e.contentUri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id);
+                                e.fullDisplayPath = rp + name;
+                                files.add(e);
+                            } else if ("all".equals(cat)) {
+                                int slash = rest.indexOf('/');
+                                String sub = slash >= 0 ? rest.substring(0, slash) : rest;
+                                if (!sub.isEmpty() && (kw.isEmpty() || sub.toLowerCase(Locale.US).contains(kw))) {
+                                    childDirs.add(sub);
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception ex) {
+                    log("读取本地下载目录失败：" + ex.getMessage());
+                }
+                for (String sub : childDirs) {
+                    LocalFileEntry d = new LocalFileEntry();
+                    d.name = sub;
+                    d.isDir = true;
+                    d.relSubDir = curRel.isEmpty() ? sub : (curRel + "/" + sub);
+                    d.fullDisplayPath = curPrefix + sub;
+                    dirs.add(d);
+                }
+            } else {
+                File base = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "QuarkDownloader");
+                File curDir = curRel.isEmpty() ? base : new File(base, curRel);
+                File[] arr = curDir.exists() ? curDir.listFiles() : null;
+                if (arr != null) {
+                    for (File f : arr) {
+                        if (f.getName().endsWith(".merging") || f.getName().startsWith(".")) continue;
+                        if (!kw.isEmpty() && !f.getName().toLowerCase(Locale.US).contains(kw)) continue;
+                        if (f.isDirectory()) {
+                            if (!"all".equals(cat)) continue;
+                            LocalFileEntry d = new LocalFileEntry();
+                            d.name = f.getName();
+                            d.isDir = true;
+                            d.modifiedMs = f.lastModified();
+                            d.relSubDir = curRel.isEmpty() ? f.getName() : (curRel + "/" + f.getName());
+                            d.diskFile = f;
+                            d.fullDisplayPath = f.getAbsolutePath();
+                            dirs.add(d);
+                        } else {
+                            if (!"all".equals(cat) && !classifyAndroidFile(f.getName()).equals(cat)) continue;
+                            LocalFileEntry e = new LocalFileEntry();
+                            e.name = f.getName();
+                            e.size = f.length();
+                            e.modifiedMs = f.lastModified();
+                            e.isDir = false;
+                            e.diskFile = f;
+                            e.fullDisplayPath = f.getAbsolutePath();
+                            files.add(e);
+                        }
+                    }
+                }
+                Collections.sort(files, (a, b) -> Long.compare(b.modifiedMs, a.modifiedMs));
+            }
+
+            long totalBytes = 0;
+            for (LocalFileEntry f : files) totalBytes += f.size;
+            final long fTotalBytes = totalBytes;
+            final int totalItems = dirs.size() + files.size();
+
+            ui.post(() -> {
+                String title = curRel.isEmpty() ? "已下载文件" : (curRel.contains("/") ? curRel.substring(curRel.lastIndexOf('/') + 1) : curRel);
+                localDirTitle.setText(title);
+                localDirStats.setText("共 " + totalItems + " 项（" + dirs.size() + " 文件夹 · " + files.size() + " 文件 · " + DownloadEngine.human(fTotalBytes) + "）");
+                localPathLabel.setText("📁 Download / QuarkDownloader" + (curRel.isEmpty() ? "" : (" / " + curRel.replace("/", " / "))));
+
+                localFilesContainer.removeAllViews();
+                if (totalItems == 0) {
+                    LinearLayout empty = new LinearLayout(this);
+                    empty.setBackground(roundBg(COL_CARD, 14, 0));
+                    empty.setPadding(dp(14), dp(16), dp(14), dp(16));
+                    TextView tv = new TextView(this);
+                    tv.setText(kw.isEmpty() && "all".equals(cat)
+                            ? "暂无已下载文件，下载完成的文件会自动显示在这里（支持打开、重命名、删除）"
+                            : "当前筛选条件下没有匹配的文件");
+                    tv.setTextSize(13);
+                    tv.setTextColor(COL_MUTED);
+                    empty.addView(tv);
+                    localFilesContainer.addView(empty);
+                    return;
+                }
+
+                SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
+                for (LocalFileEntry d : dirs) {
+                    LinearLayout row = makeLocalRow(d.name, "文件夹", "📁", COL_CIRCLE_BLUE, COL_TEXT, "›");
+                    row.setOnClickListener(v -> {
+                        localRelPath = d.relSubDir;
+                        refreshLocalFiles();
+                    });
+                    localFilesContainer.addView(row);
+                }
+
+                for (LocalFileEntry f : files) {
+                    String c = classifyAndroidFile(f.name);
+                    String glyph = "📄";
+                    int cbg = COL_CIRCLE_GRAY;
+                    if ("video".equals(c)) { glyph = "🎬"; cbg = Color.parseColor("#FCE7F3"); }
+                    else if ("image".equals(c)) { glyph = "🖼"; cbg = Color.parseColor("#DCFCE7"); }
+                    else if ("archive".equals(c)) { glyph = "📦"; cbg = Color.parseColor("#FEF3C7"); }
+                    String dateStr = f.modifiedMs > 0 ? (" · " + sdf.format(new Date(f.modifiedMs))) : "";
+                    LinearLayout row = makeLocalRow(f.name, DownloadEngine.human(f.size) + dateStr, glyph, cbg, COL_TEXT, "⋮");
+                    row.setOnClickListener(v -> showLocalFileActions(f));
+                    localFilesContainer.addView(row);
+                }
+            });
+        });
+    }
+
+    private LinearLayout makeLocalRow(String title, String sub, String glyph, int circleColor, int fgColor, String trailing) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(roundBg(COL_CARD, 14, 0));
+        row.setPadding(dp(12), dp(11), dp(14), dp(11));
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rp.bottomMargin = dp(8);
+        row.setLayoutParams(rp);
+
+        TextView circle = makeCircleIcon(glyph, circleColor, fgColor);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        clp.rightMargin = dp(12);
+        row.addView(circle, clp);
+
+        LinearLayout mid = new LinearLayout(this);
+        mid.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextSize(14);
+        t.setTextColor(COL_TEXT);
+        t.setSingleLine(true);
+        t.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        TextView s = new TextView(this);
+        s.setText(sub);
+        s.setTextSize(12);
+        s.setTextColor(COL_MUTED);
+        mid.addView(t);
+        mid.addView(s);
+        row.addView(mid, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView r = new TextView(this);
+        r.setText(trailing);
+        r.setTextSize(20);
+        r.setTextColor(COL_MUTED);
+        r.setPadding(dp(8), 0, 0, 0);
+        row.addView(r);
+        return row;
+    }
+
+    private void showLocalFileActions(LocalFileEntry entry) {
+        String[] actions = {"用系统应用打开", "重命名", "删除文件", "查看路径与大小"};
+        new AlertDialog.Builder(this)
+                .setTitle(entry.name)
+                .setItems(actions, (d, which) -> {
+                    if (which == 0) openLocalEntry(entry);
+                    else if (which == 1) renameLocalEntry(entry);
+                    else if (which == 2) deleteLocalEntry(entry);
+                    else new AlertDialog.Builder(this)
+                            .setTitle("文件详情")
+                            .setMessage("名称：" + entry.name + "\n大小：" + DownloadEngine.human(entry.size) + "\n路径：" + entry.fullDisplayPath)
+                            .setPositiveButton("知道了", null).show();
+                }).show();
+    }
+
+    private void openLocalEntry(LocalFileEntry entry) {
+        try {
+            String ext = "";
+            int dot = entry.name.lastIndexOf('.');
+            if (dot >= 0 && dot < entry.name.length() - 1) ext = entry.name.substring(dot + 1).toLowerCase(Locale.US);
+            String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            if (mime == null || mime.isEmpty()) mime = "*/*";
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            Uri uri = entry.contentUri != null ? entry.contentUri : Uri.fromFile(entry.diskFile);
+            intent.setDataAndType(uri, mime);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(Intent.createChooser(intent, "选择打开方式"));
+        } catch (Exception e) {
+            Toast.makeText(this, "无法打开：" + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void renameLocalEntry(LocalFileEntry entry) {
+        EditText et = new EditText(this);
+        et.setText(entry.name);
+        new AlertDialog.Builder(this).setTitle("重命名文件").setView(et)
+                .setPositiveButton("确定", (d, w) -> {
+                    String newName = DownloadEngine.sanitizeName(et.getText().toString().trim());
+                    if (newName.isEmpty() || newName.equals(entry.name)) return;
+                    try {
+                        if (entry.contentUri != null) {
+                            ContentValues cv = new ContentValues();
+                            cv.put(MediaStore.Downloads.DISPLAY_NAME, newName);
+                            getContentResolver().update(entry.contentUri, cv, null, null);
+                        } else if (entry.diskFile != null) {
+                            File dst = new File(entry.diskFile.getParentFile(), newName);
+                            entry.diskFile.renameTo(dst);
+                        }
+                        Toast.makeText(this, "已重命名为 " + newName, Toast.LENGTH_SHORT).show();
+                        refreshLocalFiles();
+                    } catch (Exception e) {
+                        Toast.makeText(this, "重命名失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                    }
+                }).setNegativeButton("取消", null).show();
+    }
+
+    private void deleteLocalEntry(LocalFileEntry entry) {
+        new AlertDialog.Builder(this).setTitle("确认删除").setMessage("确定删除 " + entry.name + "？")
+                .setPositiveButton("删除", (d, w) -> {
+                    try {
+                        if (entry.contentUri != null) {
+                            getContentResolver().delete(entry.contentUri, null, null);
+                        } else if (entry.diskFile != null) {
+                            entry.diskFile.delete();
+                        }
+                        Toast.makeText(this, "已删除", Toast.LENGTH_SHORT).show();
+                        refreshLocalFiles();
+                    } catch (Exception e) {
+                        Toast.makeText(this, "删除失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                    }
+                }).setNegativeButton("取消", null).show();
+    }
+
+    // ==================== Page 4: 设置与日志 ====================
     private View buildSettingsPage() {
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
