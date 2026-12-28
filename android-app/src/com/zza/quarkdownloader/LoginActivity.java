@@ -3,8 +3,11 @@ package com.zza.quarkdownloader;
 import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
+import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.WebChromeClient;
@@ -24,59 +27,81 @@ public class LoginActivity extends Activity {
     private WebView webView;
     private TextView tipText;
 
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private GradientDrawable pill(int bg, int rDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(bg);
+        d.setCornerRadius(dp(rDp));
+        return d;
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.WHITE);
+        root.setBackgroundColor(Color.parseColor("#FAFBFD"));
         root.setFitsSystemWindows(true);
-        getWindow().setStatusBarColor(Color.parseColor("#1D4ED8"));
+        getWindow().setStatusBarColor(Color.parseColor("#FAFBFD"));
+        if (Build.VERSION.SDK_INT >= 23) {
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        }
 
-        // 顶部工具栏
+        // 顶部 Material You 浅色操作条
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setBackgroundColor(Color.parseColor("#1D4ED8"));
-        bar.setPadding(24, 24, 24, 24);
+        bar.setBackgroundColor(Color.parseColor("#FAFBFD"));
+        bar.setPadding(dp(12), dp(10), dp(12), dp(10));
         bar.setGravity(Gravity.CENTER_VERTICAL);
 
         Button btnCancel = new Button(this);
         btnCancel.setText("取消");
         btnCancel.setAllCaps(false);
-        btnCancel.setTextColor(Color.WHITE);
+        btnCancel.setTextSize(13);
+        btnCancel.setTextColor(Color.parseColor("#334155"));
         btnCancel.setGravity(Gravity.CENTER);
-        btnCancel.setPadding(24, 12, 24, 12);
-        btnCancel.setBackgroundColor(Color.parseColor("#1E40AF"));
+        btnCancel.setPadding(dp(14), dp(6), dp(14), dp(6));
+        btnCancel.setMinHeight(dp(36));
+        btnCancel.setMinimumHeight(dp(36));
+        btnCancel.setBackground(pill(Color.parseColor("#F1F4F9"), 10));
         btnCancel.setOnClickListener(v -> finish());
         bar.addView(btnCancel);
 
         tipText = new TextView(this);
-        tipText.setText("登录后点右侧抓取 Cookie");
-        tipText.setTextColor(Color.WHITE);
+        tipText.setText("登录夸克后点右侧抓取");
+        tipText.setTextColor(Color.parseColor("#111827"));
         tipText.setTextSize(14);
         tipText.setGravity(Gravity.CENTER);
-        tipText.setPadding(16, 0, 16, 0);
-        LinearLayout.LayoutParams lpTip = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        bar.addView(tipText, lpTip);
+        tipText.setPadding(dp(8), 0, dp(8), 0);
+        bar.addView(tipText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         Button btnGrab = new Button(this);
         btnGrab.setText("抓取 Cookie");
         btnGrab.setAllCaps(false);
-        btnGrab.setTextColor(Color.parseColor("#1D4ED8"));
+        btnGrab.setTextSize(13);
+        btnGrab.setTextColor(Color.WHITE);
         btnGrab.setGravity(Gravity.CENTER);
-        btnGrab.setPadding(24, 12, 24, 12);
-        btnGrab.setBackgroundColor(Color.WHITE);
+        btnGrab.setPadding(dp(14), dp(6), dp(14), dp(6));
+        btnGrab.setMinHeight(dp(36));
+        btnGrab.setMinimumHeight(dp(36));
+        btnGrab.setBackground(pill(Color.parseColor("#3B67E8"), 10));
         btnGrab.setOnClickListener(v -> captureCookie());
         bar.addView(btnGrab);
 
         root.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        View divider = new View(this);
+        divider.setBackgroundColor(Color.parseColor("#E6EAF2"));
+        root.addView(divider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
         webView = new WebView(this);
         root.addView(webView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
 
-        // 清空上次登录态，支持多账号独立登录不串号
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
         cm.setAcceptThirdPartyCookies(webView, true);

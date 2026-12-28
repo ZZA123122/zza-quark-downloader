@@ -13,12 +13,15 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -39,12 +42,23 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class MainActivity extends Activity {
     private static final int REQ_LOGIN = 1001;
+
+    // Material You 浅色云母极简色板（与电脑端 1:1 统一）
+    private static final int COL_BG = Color.parseColor("#FAFBFD");
+    private static final int COL_CARD = Color.parseColor("#F3F5F9");
+    private static final int COL_CARD_CHECKED = Color.parseColor("#E3ECFD");
+    private static final int COL_PILL_ACTIVE = Color.parseColor("#D7E2F9");
+    private static final int COL_CIRCLE_BLUE = Color.parseColor("#DCE6FA");
+    private static final int COL_CIRCLE_GRAY = Color.parseColor("#E6E9F0");
+    private static final int COL_PRIMARY = Color.parseColor("#3B67E8");
+    private static final int COL_BLUE_TEXT = Color.parseColor("#2E5AAC");
+    private static final int COL_TEXT = Color.parseColor("#111827");
+    private static final int COL_MUTED = Color.parseColor("#64748B");
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService bg = Executors.newCachedThreadPool();
@@ -60,7 +74,7 @@ public class MainActivity extends Activity {
     private List<QuarkApi.ShareFile> currentFiles = new ArrayList<>();
     private final Set<String> checkedFids = new HashSet<>();
 
-    // 多任务并行队列
+    // 动态多任务并行队列
     private final List<DownloadEngine.TaskItem> queue = new ArrayList<>();
     private final Map<String, TextView[]> queueRowViews = new HashMap<>(); // [subInfo, status]
     private AtomicBoolean queueCancelled = null;
@@ -68,24 +82,40 @@ public class MainActivity extends Activity {
     private final AtomicLong windowBytes = new AtomicLong(0);
     private double globalSpeedBps = 0;
 
-    // UI
-    private TextView headerStats;
-    private LinearLayout accContainer;
+    // 底部 4 Tab 页面切换
+    private final View[] pages = new View[4];
+    private final TextView[] navIcons = new TextView[4];
+    private final TextView[] navLabels = new TextView[4];
+    private TextView topSpeedPill;
+
+    // Page 0: 解析浏览
     private EditText urlInput;
     private EditText pwdInput;
+    private TextView dirTitleLabel;
+    private TextView dirCountLabel;
     private TextView pathLabel;
     private LinearLayout fileContainer;
-    private EditText parallelInput;
-    private EditText connInput;
-    private EditText chunkInput;
     private TextView selFileLabel;
     private Button dlSelBtn;
     private Button dlAllBtn;
+    private boolean allCheckedFlag = false;
+
+    // Page 1: 账号池
+    private TextView accSubLabel;
+    private LinearLayout accContainer;
+
+    // Page 2: 下载任务
+    private TextView queueSummaryLabel;
     private Button startQueueBtn;
     private Button stopQueueBtn;
     private ProgressBar progressBar;
     private TextView statusLabel;
     private LinearLayout queueContainer;
+
+    // Page 3: 设置与日志
+    private EditText parallelInput;
+    private EditText connInput;
+    private EditText chunkInput;
     private TextView logView;
     private ScrollView logScroll;
 
@@ -118,9 +148,11 @@ public class MainActivity extends Activity {
 
         buildUi();
         renderAccounts();
+        renderFileRows();
         renderQueueList();
+        selectTab(0);
         ui.postDelayed(speedTick, 500);
-        log("v3.0 就绪 · 支持勾选文件夹递归下载 + 多任务多线程并发！");
+        log("ZZA夸克下载器 v3.2 就绪 · Material You 极简多任务并行引擎");
     }
 
     @Override
@@ -141,47 +173,37 @@ public class MainActivity extends Activity {
         return d;
     }
 
-    private LinearLayout makeCard(String title) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(roundBg(Color.WHITE, 12, Color.parseColor("#E2E8F0")));
-        card.setPadding(dp(14), dp(12), dp(14), dp(12));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(12);
-        card.setLayoutParams(lp);
-
-        TextView tv = new TextView(this);
-        tv.setText(title);
-        tv.setTextSize(15);
-        tv.setTypeface(null, Typeface.BOLD);
-        tv.setTextColor(Color.parseColor("#0F172A"));
-        tv.setPadding(0, 0, 0, dp(8));
-        card.addView(tv);
-        return card;
+    private GradientDrawable circleBg(int color) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(color);
+        return d;
     }
 
-    private Button makeBtn(String text, String style, View.OnClickListener listener) {
+    private Button makePill(String text, String style, View.OnClickListener listener) {
         Button b = new Button(this);
         b.setText(text);
         b.setAllCaps(false);
         b.setSingleLine(true);
         b.setGravity(Gravity.CENTER);
         b.setTextSize(12.5f);
-        b.setPadding(dp(10), dp(7), dp(10), dp(7));
-        b.setMinHeight(dp(38));
-        b.setMinimumHeight(dp(38));
+        b.setPadding(dp(12), dp(6), dp(12), dp(6));
+        b.setMinHeight(dp(36));
+        b.setMinimumHeight(dp(36));
+        b.setStateListAnimator(null);
         if ("primary".equals(style)) {
             b.setTextColor(Color.WHITE);
-            b.setBackground(roundBg(Color.parseColor("#2563EB"), 8, 0));
-        } else if ("success".equals(style)) {
-            b.setTextColor(Color.WHITE);
-            b.setBackground(roundBg(Color.parseColor("#16A34A"), 8, 0));
+            b.setTypeface(null, Typeface.BOLD);
+            b.setBackground(roundBg(COL_PRIMARY, 11, 0));
+        } else if ("tonal".equals(style)) {
+            b.setTextColor(Color.parseColor("#1E3A8A"));
+            b.setBackground(roundBg(COL_CIRCLE_BLUE, 11, 0));
         } else if ("danger".equals(style)) {
             b.setTextColor(Color.parseColor("#B91C1C"));
-            b.setBackground(roundBg(Color.parseColor("#FEF2F2"), 8, Color.parseColor("#FCA5A5")));
+            b.setBackground(roundBg(Color.parseColor("#FEF2F2"), 11, Color.parseColor("#FCA5A5")));
         } else {
-            b.setTextColor(Color.parseColor("#1E293B"));
-            b.setBackground(roundBg(Color.parseColor("#F1F5F9"), 8, Color.parseColor("#CBD5E1")));
+            b.setTextColor(Color.parseColor("#334155"));
+            b.setBackground(roundBg(Color.WHITE, 11, Color.parseColor("#E2E8F0")));
         }
         b.setOnClickListener(listener);
         return b;
@@ -191,205 +213,411 @@ public class MainActivity extends Activity {
         EditText et = new EditText(this);
         et.setText(def);
         et.setInputType(InputType.TYPE_CLASS_NUMBER);
-        et.setTextSize(13);
+        et.setTextSize(13.5f);
+        et.setTextColor(COL_TEXT);
         et.setGravity(Gravity.CENTER);
-        et.setBackground(roundBg(Color.parseColor("#F8FAFC"), 6, Color.parseColor("#CBD5E1")));
-        et.setPadding(dp(6), dp(4), dp(6), dp(4));
+        et.setBackground(roundBg(Color.WHITE, 10, Color.parseColor("#DCE2EC")));
+        et.setPadding(dp(8), dp(6), dp(8), dp(6));
         return et;
+    }
+
+    private TextView makePageTitle(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(24);
+        tv.setTypeface(null, Typeface.BOLD);
+        tv.setTextColor(COL_TEXT);
+        tv.setPadding(0, dp(4), 0, dp(10));
+        return tv;
     }
 
     private void buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.parseColor("#F1F5F9"));
+        root.setBackgroundColor(COL_BG);
         root.setFitsSystemWindows(true);
-        getWindow().setStatusBarColor(Color.parseColor("#172554"));
+        getWindow().setStatusBarColor(COL_BG);
+        if (Build.VERSION.SDK_INT >= 23) {
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        }
 
-        // 顶部 Header + 实时仪表盘
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.VERTICAL);
-        header.setBackgroundColor(Color.parseColor("#172554"));
-        header.setPadding(dp(16), dp(14), dp(16), dp(14));
-        TextView title = new TextView(this);
-        title.setText("ZZA夸克下载器 · 多任务并行版");
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(18);
-        title.setTypeface(null, Typeface.BOLD);
-        headerStats = new TextView(this);
-        headerStats.setText("总速度：0.0 B/s  ·  队列：0/0  ·  边下边加多任务并行");
-        headerStats.setTextColor(Color.parseColor("#93C5FD"));
-        headerStats.setTextSize(12);
-        headerStats.setPadding(0, dp(3), 0, 0);
-        header.addView(title);
-        header.addView(headerStats);
-        root.addView(header);
+        // 顶部极简轻盈栏（胡桃头像 + 名称 + 实时速度胶囊）
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(dp(16), dp(10), dp(16), dp(6));
 
-        ScrollView scroll = new ScrollView(this);
+        ImageView avatar = new ImageView(this);
+        avatar.setImageResource(R.mipmap.ic_launcher);
+        LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(28), dp(28));
+        avLp.rightMargin = dp(8);
+        topBar.addView(avatar, avLp);
+
+        TextView appTitle = new TextView(this);
+        appTitle.setText("ZZA夸克下载器");
+        appTitle.setTextSize(15);
+        appTitle.setTypeface(null, Typeface.BOLD);
+        appTitle.setTextColor(COL_TEXT);
+        topBar.addView(appTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        topSpeedPill = new TextView(this);
+        topSpeedPill.setText("0 B/s");
+        topSpeedPill.setTextSize(12);
+        topSpeedPill.setTypeface(null, Typeface.BOLD);
+        topSpeedPill.setTextColor(COL_BLUE_TEXT);
+        topSpeedPill.setBackground(roundBg(COL_CIRCLE_BLUE, 14, 0));
+        topSpeedPill.setPadding(dp(12), dp(5), dp(12), dp(5));
+        topSpeedPill.setOnClickListener(v -> selectTab(2));
+        topBar.addView(topSpeedPill);
+        root.addView(topBar);
+
+        // 主内容区（4 个 Tab 页面切换）
+        FrameLayout contentFrame = new FrameLayout(this);
+        pages[0] = buildParsePage();
+        pages[1] = buildAccountsPage();
+        pages[2] = buildQueuePage();
+        pages[3] = buildSettingsPage();
+        for (View p : pages) {
+            contentFrame.addView(p, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        root.addView(contentFrame, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // 底部 Material You 导航栏（柔和雾蓝激活胶囊）
+        View div = new View(this);
+        div.setBackgroundColor(Color.parseColor("#E9EDF5"));
+        root.addView(div, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        LinearLayout bottomNav = new LinearLayout(this);
+        bottomNav.setOrientation(LinearLayout.HORIZONTAL);
+        bottomNav.setBackgroundColor(Color.parseColor("#F8FAFD"));
+        bottomNav.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+        String[] icons = {"🔗", "☁", "⬇", "⚙"};
+        String[] labels = {"解析", "账号", "下载", "设置"};
+        for (int i = 0; i < 4; i++) {
+            final int idx = i;
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setGravity(Gravity.CENTER);
+            item.setOnClickListener(v -> selectTab(idx));
+
+            TextView ic = new TextView(this);
+            ic.setText(icons[i]);
+            ic.setTextSize(16);
+            ic.setGravity(Gravity.CENTER);
+            ic.setTextColor(COL_TEXT);
+            LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(dp(56), dp(30));
+            item.addView(ic, icLp);
+
+            TextView lb = new TextView(this);
+            lb.setText(labels[i]);
+            lb.setTextSize(11.5f);
+            lb.setGravity(Gravity.CENTER);
+            lb.setPadding(0, dp(3), 0, 0);
+            item.addView(lb);
+
+            navIcons[i] = ic;
+            navLabels[i] = lb;
+            bottomNav.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        root.addView(bottomNav);
+
+        setContentView(root);
+    }
+
+    private void selectTab(int idx) {
+        for (int i = 0; i < 4; i++) {
+            boolean active = (i == idx);
+            pages[i].setVisibility(active ? View.VISIBLE : View.GONE);
+            navIcons[i].setBackground(active ? roundBg(COL_PILL_ACTIVE, 15, 0) : null);
+            navLabels[i].setTypeface(null, active ? Typeface.BOLD : Typeface.NORMAL);
+            navLabels[i].setTextColor(active ? COL_TEXT : COL_MUTED);
+        }
+    }
+
+    private ScrollView wrapScroll(LinearLayout body) {
+        ScrollView sv = new ScrollView(this);
+        body.setPadding(dp(16), dp(4), dp(16), dp(24));
+        sv.addView(body);
+        return sv;
+    }
+
+    // ==================== Page 0: 网盘解析 ====================
+    private View buildParsePage() {
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(12), dp(12), dp(12), dp(24));
-        scroll.addView(body);
-        root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        body.addView(makePageTitle("网盘解析"));
 
-        // ① 账号池
-        LinearLayout cardAcc = makeCard("① 账号池（长按可移除 · 多号叠加 11+ MiB/s）");
-        accContainer = new LinearLayout(this);
-        accContainer.setOrientation(LinearLayout.VERTICAL);
-        cardAcc.addView(accContainer);
+        // 圆角柔和分享链接输入卡
+        LinearLayout searchCard = new LinearLayout(this);
+        searchCard.setOrientation(LinearLayout.VERTICAL);
+        searchCard.setBackground(roundBg(COL_CARD, 16, 0));
+        searchCard.setPadding(dp(14), dp(12), dp(14), dp(12));
 
-        LinearLayout accBtns = new LinearLayout(this);
-        accBtns.setOrientation(LinearLayout.HORIZONTAL);
-        accBtns.setPadding(0, dp(8), 0, 0);
-        Button btnLogin = makeBtn("内置登录添加", "primary", v -> startActivityForResult(new Intent(this, LoginActivity.class), REQ_LOGIN));
-        Button btnManual = makeBtn("粘贴 Cookie", "default", v -> showManualCookieDialog());
-        Button btnRefresh = makeBtn("刷新状态", "default", v -> refreshAccounts());
-        LinearLayout.LayoutParams bp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        bp1.rightMargin = dp(6);
-        accBtns.addView(btnLogin, bp1);
-        LinearLayout.LayoutParams bp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        bp2.rightMargin = dp(6);
-        accBtns.addView(btnManual, bp2);
-        accBtns.addView(btnRefresh, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        cardAcc.addView(accBtns);
-        body.addView(cardAcc);
-
-        // ② 分享浏览（支持勾选文件夹 & 批量多选）
-        LinearLayout cardShare = makeCard("② 分享浏览（勾选框可多选文件或整文件夹递归下载）");
         urlInput = new EditText(this);
-        urlInput.setHint("粘贴 https://pan.quark.cn/s/... 或整段分享口令");
-        urlInput.setTextSize(13);
-        urlInput.setBackground(roundBg(Color.parseColor("#F8FAFC"), 8, Color.parseColor("#CBD5E1")));
-        urlInput.setPadding(dp(10), dp(8), dp(10), dp(8));
-        cardShare.addView(urlInput);
+        urlInput.setHint("粘贴夸克分享链接或整段口令");
+        urlInput.setHintTextColor(COL_MUTED);
+        urlInput.setTextColor(COL_TEXT);
+        urlInput.setTextSize(13.5f);
+        urlInput.setBackground(roundBg(Color.WHITE, 10, Color.parseColor("#E2E8F0")));
+        urlInput.setPadding(dp(12), dp(9), dp(12), dp(9));
+        searchCard.addView(urlInput);
 
         LinearLayout pwdRow = new LinearLayout(this);
         pwdRow.setOrientation(LinearLayout.HORIZONTAL);
-        pwdRow.setPadding(0, dp(8), 0, 0);
         pwdRow.setGravity(Gravity.CENTER_VERTICAL);
+        pwdRow.setPadding(0, dp(8), 0, 0);
         pwdInput = new EditText(this);
         pwdInput.setHint("提取码（可选）");
+        pwdInput.setHintTextColor(COL_MUTED);
+        pwdInput.setTextColor(COL_TEXT);
         pwdInput.setTextSize(13);
-        pwdInput.setBackground(roundBg(Color.parseColor("#F8FAFC"), 8, Color.parseColor("#CBD5E1")));
-        pwdInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+        pwdInput.setBackground(roundBg(Color.WHITE, 10, Color.parseColor("#E2E8F0")));
+        pwdInput.setPadding(dp(12), dp(8), dp(12), dp(8));
         LinearLayout.LayoutParams lpPwd = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         lpPwd.rightMargin = dp(8);
         pwdRow.addView(pwdInput, lpPwd);
-        pwdRow.addView(makeBtn("解析分享", "primary", v -> parseShare()));
-        cardShare.addView(pwdRow);
+        pwdRow.addView(makePill("解析分享", "primary", v -> parseShare()));
+        searchCard.addView(pwdRow);
+        body.addView(searchCard);
 
-        LinearLayout navRow = new LinearLayout(this);
-        navRow.setOrientation(LinearLayout.HORIZONTAL);
-        navRow.setPadding(0, dp(10), 0, dp(6));
-        navRow.setGravity(Gravity.CENTER_VERTICAL);
+        // 目录返回与操作栏（复刻 YunX：← 夸克网盘 / 共 N 项 + 全选）
+        LinearLayout dirBar = new LinearLayout(this);
+        dirBar.setOrientation(LinearLayout.HORIZONTAL);
+        dirBar.setGravity(Gravity.CENTER_VERTICAL);
+        dirBar.setPadding(0, dp(14), 0, dp(4));
+
+        Button backBtn = makePill("←", "ghost", v -> goUp());
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(40), dp(36));
+        blp.rightMargin = dp(10);
+        dirBar.addView(backBtn, blp);
+
+        LinearLayout dirInfo = new LinearLayout(this);
+        dirInfo.setOrientation(LinearLayout.VERTICAL);
+        dirTitleLabel = new TextView(this);
+        dirTitleLabel.setText("夸克网盘");
+        dirTitleLabel.setTextSize(15);
+        dirTitleLabel.setTypeface(null, Typeface.BOLD);
+        dirTitleLabel.setTextColor(COL_TEXT);
+        dirCountLabel = new TextView(this);
+        dirCountLabel.setText("等待解析分享链接");
+        dirCountLabel.setTextSize(12);
+        dirCountLabel.setTextColor(COL_MUTED);
+        dirInfo.addView(dirTitleLabel);
+        dirInfo.addView(dirCountLabel);
+        dirBar.addView(dirInfo, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        dirBar.addView(makePill("全选", "tonal", v -> {
+            allCheckedFlag = !allCheckedFlag;
+            toggleAllChecks(allCheckedFlag);
+        }));
+        body.addView(dirBar);
+
         pathLabel = new TextView(this);
-        pathLabel.setText("根目录");
+        pathLabel.setText("📁 夸克网盘");
         pathLabel.setTextSize(12.5f);
-        pathLabel.setTextColor(Color.parseColor("#475569"));
-        navRow.addView(pathLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Button bAll = makeBtn("全选", "default", v -> toggleAllChecks(true));
-        Button bNone = makeBtn("取消", "default", v -> toggleAllChecks(false));
-        Button bUp = makeBtn("上一级", "default", v -> goUp());
-        LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        np.rightMargin = dp(4);
-        navRow.addView(bAll, np);
-        LinearLayout.LayoutParams np2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        np2.rightMargin = dp(4);
-        navRow.addView(bNone, np2);
-        navRow.addView(bUp);
-        cardShare.addView(navRow);
+        pathLabel.setTextColor(COL_BLUE_TEXT);
+        pathLabel.setPadding(dp(2), dp(2), 0, dp(10));
+        body.addView(pathLabel);
 
         fileContainer = new LinearLayout(this);
         fileContainer.setOrientation(LinearLayout.VERTICAL);
-        cardShare.addView(fileContainer);
+        body.addView(fileContainer);
+
+        // 底部柔和入队条
+        LinearLayout actCard = new LinearLayout(this);
+        actCard.setOrientation(LinearLayout.VERTICAL);
+        actCard.setBackground(roundBg(COL_CARD, 16, 0));
+        actCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams acLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        acLp.topMargin = dp(8);
+        actCard.setLayoutParams(acLp);
 
         selFileLabel = new TextView(this);
-        selFileLabel.setText("勾选文件或文件夹后点击下方下载（点目录名可进入）");
+        selFileLabel.setText("勾选文件或文件夹即可多任务并行下载");
         selFileLabel.setTextSize(12.5f);
-        selFileLabel.setTextColor(Color.parseColor("#1E40AF"));
-        selFileLabel.setPadding(0, dp(8), 0, dp(8));
-        cardShare.addView(selFileLabel);
+        selFileLabel.setTextColor(COL_MUTED);
+        selFileLabel.setPadding(0, 0, 0, dp(8));
+        actCard.addView(selFileLabel);
 
         LinearLayout enqBtns = new LinearLayout(this);
         enqBtns.setOrientation(LinearLayout.HORIZONTAL);
-        dlSelBtn = makeBtn("下载所选（含文件夹）", "primary", v -> enqueueSelected(false));
-        dlAllBtn = makeBtn("下载当前全部", "success", v -> enqueueSelected(true));
+        dlSelBtn = makePill("下载所选（含文件夹）", "primary", v -> enqueueSelected(false));
+        dlAllBtn = makePill("下载全部", "tonal", v -> enqueueSelected(true));
         LinearLayout.LayoutParams ep1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.35f);
         ep1.rightMargin = dp(8);
         enqBtns.addView(dlSelBtn, ep1);
         enqBtns.addView(dlAllBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        cardShare.addView(enqBtns);
-        body.addView(cardShare);
+        actCard.addView(enqBtns);
+        body.addView(actCard);
 
-        // ③ 多任务并行队列 & 并发参数
-        LinearLayout cardQueue = makeCard("③ 多任务并发下载队列（点击单个任务可停止/重试）");
-        LinearLayout paramRow = new LinearLayout(this);
-        paramRow.setOrientation(LinearLayout.HORIZONTAL);
-        paramRow.setGravity(Gravity.CENTER_VERTICAL);
+        return wrapScroll(body);
+    }
 
-        TextView l0 = new TextView(this); l0.setText("并行任务:"); l0.setTextSize(12);
-        parallelInput = makeNumInput("2");
-        TextView l1 = new TextView(this); l1.setText("  每号线程:"); l1.setTextSize(12);
-        connInput = makeNumInput("4");
-        TextView l2 = new TextView(this); l2.setText("  每段MiB:"); l2.setTextSize(12);
-        chunkInput = makeNumInput("4");
+    // ==================== Page 1: 账号池 ====================
+    private View buildAccountsPage() {
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.addView(makePageTitle("账号池"));
 
-        paramRow.addView(l0);
-        paramRow.addView(parallelInput, new LinearLayout.LayoutParams(dp(44), ViewGroup.LayoutParams.WRAP_CONTENT));
-        paramRow.addView(l1);
-        paramRow.addView(connInput, new LinearLayout.LayoutParams(dp(44), ViewGroup.LayoutParams.WRAP_CONTENT));
-        paramRow.addView(l2);
-        paramRow.addView(chunkInput, new LinearLayout.LayoutParams(dp(44), ViewGroup.LayoutParams.WRAP_CONTENT));
-        cardQueue.addView(paramRow);
+        accSubLabel = new TextView(this);
+        accSubLabel.setText("多账号并发叠加，实测 10+ MiB/s");
+        accSubLabel.setTextSize(13);
+        accSubLabel.setTextColor(COL_MUTED);
+        accSubLabel.setPadding(0, 0, 0, dp(12));
+        body.addView(accSubLabel);
+
+        LinearLayout accBtns = new LinearLayout(this);
+        accBtns.setOrientation(LinearLayout.HORIZONTAL);
+        accBtns.setPadding(0, 0, 0, dp(14));
+        Button btnLogin = makePill("＋ 登录添加", "primary", v -> startActivityForResult(new Intent(this, LoginActivity.class), REQ_LOGIN));
+        Button btnManual = makePill("粘贴 Cookie", "tonal", v -> showManualCookieDialog());
+        Button btnRefresh = makePill("刷新", "ghost", v -> refreshAccounts());
+        LinearLayout.LayoutParams bp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f); bp1.rightMargin = dp(6);
+        LinearLayout.LayoutParams bp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f); bp2.rightMargin = dp(6);
+        accBtns.addView(btnLogin, bp1);
+        accBtns.addView(btnManual, bp2);
+        accBtns.addView(btnRefresh, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f));
+        body.addView(accBtns);
+
+        accContainer = new LinearLayout(this);
+        accContainer.setOrientation(LinearLayout.VERTICAL);
+        body.addView(accContainer);
+
+        return wrapScroll(body);
+    }
+
+    // ==================== Page 2: 下载任务 ====================
+    private View buildQueuePage() {
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.addView(makePageTitle("下载任务"));
+
+        LinearLayout sumCard = new LinearLayout(this);
+        sumCard.setOrientation(LinearLayout.VERTICAL);
+        sumCard.setBackground(roundBg(COL_CARD, 16, 0));
+        sumCard.setPadding(dp(14), dp(14), dp(14), dp(14));
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        scLp.bottomMargin = dp(12);
+        sumCard.setLayoutParams(scLp);
+
+        queueSummaryLabel = new TextView(this);
+        queueSummaryLabel.setText("实时总速度 0 B/s · 0/0 任务");
+        queueSummaryLabel.setTextSize(14);
+        queueSummaryLabel.setTypeface(null, Typeface.BOLD);
+        queueSummaryLabel.setTextColor(COL_TEXT);
+        sumCard.addView(queueSummaryLabel);
+
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(1000);
+        LinearLayout.LayoutParams lpProg = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8));
+        lpProg.topMargin = dp(8);
+        sumCard.addView(progressBar, lpProg);
+
+        statusLabel = new TextView(this);
+        statusLabel.setText("队列空闲（已保存至 Download/QuarkDownloader/）");
+        statusLabel.setTextSize(12);
+        statusLabel.setTextColor(COL_MUTED);
+        statusLabel.setPadding(0, dp(6), 0, dp(10));
+        sumCard.addView(statusLabel);
 
         LinearLayout qBtns = new LinearLayout(this);
         qBtns.setOrientation(LinearLayout.HORIZONTAL);
-        qBtns.setPadding(0, dp(8), 0, 0);
-        startQueueBtn = makeBtn("继续队列", "primary", v -> startQueueIfNeeded());
-        stopQueueBtn = makeBtn("暂停全部", "danger", v -> stopQueue());
+        startQueueBtn = makePill("继续", "primary", v -> startQueueIfNeeded());
+        stopQueueBtn = makePill("暂停全部", "danger", v -> stopQueue());
         stopQueueBtn.setEnabled(false);
-        Button retryBtn = makeBtn("重试失败", "default", v -> retryFailed());
-        Button clearBtn = makeBtn("清已完成", "default", v -> clearCompleted());
-        LinearLayout.LayoutParams qp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f); qp1.rightMargin = dp(4);
-        LinearLayout.LayoutParams qp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f); qp2.rightMargin = dp(4);
-        LinearLayout.LayoutParams qp3 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f); qp3.rightMargin = dp(4);
+        Button retryBtn = makePill("重试失败", "tonal", v -> retryFailed());
+        Button clearBtn = makePill("清已完成", "ghost", v -> clearCompleted());
+        LinearLayout.LayoutParams qp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f); qp1.rightMargin = dp(5);
+        LinearLayout.LayoutParams qp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f); qp2.rightMargin = dp(5);
+        LinearLayout.LayoutParams qp3 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f); qp3.rightMargin = dp(5);
         qBtns.addView(startQueueBtn, qp1);
         qBtns.addView(stopQueueBtn, qp2);
         qBtns.addView(retryBtn, qp3);
         qBtns.addView(clearBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        cardQueue.addView(qBtns);
-
-        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        progressBar.setMax(1000);
-        LinearLayout.LayoutParams lpProg = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(10));
-        lpProg.topMargin = dp(10);
-        cardQueue.addView(progressBar, lpProg);
-
-        statusLabel = new TextView(this);
-        statusLabel.setText("队列空闲");
-        statusLabel.setTextSize(12);
-        statusLabel.setTextColor(Color.parseColor("#475569"));
-        statusLabel.setPadding(0, dp(4), 0, dp(8));
-        cardQueue.addView(statusLabel);
+        sumCard.addView(qBtns);
+        body.addView(sumCard);
 
         queueContainer = new LinearLayout(this);
         queueContainer.setOrientation(LinearLayout.VERTICAL);
-        cardQueue.addView(queueContainer);
-        body.addView(cardQueue);
+        body.addView(queueContainer);
 
-        // ④ 日志
-        LinearLayout cardLog = makeCard("④ 实时运行日志");
+        return wrapScroll(body);
+    }
+
+    // ==================== Page 3: 设置与日志 ====================
+    private View buildSettingsPage() {
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.addView(makePageTitle("设置"));
+
+        LinearLayout paramCard = new LinearLayout(this);
+        paramCard.setOrientation(LinearLayout.VERTICAL);
+        paramCard.setBackground(roundBg(COL_CARD, 16, 0));
+        paramCard.setPadding(dp(14), dp(14), dp(14), dp(14));
+        LinearLayout.LayoutParams pcLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pcLp.bottomMargin = dp(12);
+        paramCard.setLayoutParams(pcLp);
+
+        TextView pTitle = new TextView(this);
+        pTitle.setText("多任务并发引擎参数");
+        pTitle.setTextSize(14);
+        pTitle.setTypeface(null, Typeface.BOLD);
+        pTitle.setTextColor(COL_TEXT);
+        pTitle.setPadding(0, 0, 0, dp(10));
+        paramCard.addView(pTitle);
+
+        LinearLayout paramRow = new LinearLayout(this);
+        paramRow.setOrientation(LinearLayout.HORIZONTAL);
+        paramRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView l0 = new TextView(this); l0.setText("并行任务:"); l0.setTextSize(12.5f); l0.setTextColor(COL_MUTED);
+        parallelInput = makeNumInput("2");
+        TextView l1 = new TextView(this); l1.setText("  每号线程:"); l1.setTextSize(12.5f); l1.setTextColor(COL_MUTED);
+        connInput = makeNumInput("4");
+        TextView l2 = new TextView(this); l2.setText("  每段MiB:"); l2.setTextSize(12.5f); l2.setTextColor(COL_MUTED);
+        chunkInput = makeNumInput("4");
+
+        paramRow.addView(l0);
+        paramRow.addView(parallelInput, new LinearLayout.LayoutParams(dp(46), ViewGroup.LayoutParams.WRAP_CONTENT));
+        paramRow.addView(l1);
+        paramRow.addView(connInput, new LinearLayout.LayoutParams(dp(46), ViewGroup.LayoutParams.WRAP_CONTENT));
+        paramRow.addView(l2);
+        paramRow.addView(chunkInput, new LinearLayout.LayoutParams(dp(46), ViewGroup.LayoutParams.WRAP_CONTENT));
+        paramCard.addView(paramRow);
+
+        TextView saveHint = new TextView(this);
+        saveHint.setText("保存路径：手机内部存储 / Download / QuarkDownloader /");
+        saveHint.setTextSize(12);
+        saveHint.setTextColor(COL_MUTED);
+        saveHint.setPadding(0, dp(10), 0, 0);
+        paramCard.addView(saveHint);
+        body.addView(paramCard);
+
+        LinearLayout logCard = new LinearLayout(this);
+        logCard.setOrientation(LinearLayout.VERTICAL);
+        logCard.setBackground(roundBg(COL_CARD, 16, 0));
+        logCard.setPadding(dp(14), dp(12), dp(14), dp(14));
+
+        TextView lTitle = new TextView(this);
+        lTitle.setText("实时运行日志");
+        lTitle.setTextSize(14);
+        lTitle.setTypeface(null, Typeface.BOLD);
+        lTitle.setTextColor(COL_TEXT);
+        lTitle.setPadding(0, 0, 0, dp(8));
+        logCard.addView(lTitle);
+
         logScroll = new ScrollView(this);
-        logScroll.setBackground(roundBg(Color.parseColor("#0F172A"), 8, 0));
+        logScroll.setBackground(roundBg(Color.WHITE, 12, Color.parseColor("#E6EAF2")));
         logScroll.setPadding(dp(10), dp(8), dp(10), dp(8));
         logView = new TextView(this);
-        logView.setTextColor(Color.parseColor("#E2E8F0"));
+        logView.setTextColor(Color.parseColor("#334155"));
         logView.setTextSize(11);
         logView.setTypeface(Typeface.MONOSPACE);
         logScroll.addView(logView);
-        cardLog.addView(logScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(190)));
-        body.addView(cardLog);
+        logCard.addView(logScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(260)));
+        body.addView(logCard);
 
-        setContentView(root);
+        return wrapScroll(body);
     }
 
     private void log(String msg) {
@@ -413,7 +641,8 @@ public class MainActivity extends Activity {
             }
         }
         String spdStr = DownloadEngine.human(globalSpeedBps) + "/s";
-        headerStats.setText("总速度：" + spdStr + "  ·  队列：" + done + "/" + total);
+        topSpeedPill.setText(spdStr);
+        queueSummaryLabel.setText("实时总速度 " + spdStr + "  ·  " + done + "/" + total + " 任务");
         if (totalBytes > 0) {
             double pct = Math.min(100.0, doneBytes * 100.0 / totalBytes);
             progressBar.setProgress((int) (pct * 10));
@@ -426,48 +655,79 @@ public class MainActivity extends Activity {
         }
     }
 
+    private TextView makeCircleIcon(String glyph, int bgColor, int fgColor) {
+        TextView ic = new TextView(this);
+        ic.setText(glyph);
+        ic.setTextSize(16);
+        ic.setTextColor(fgColor);
+        ic.setGravity(Gravity.CENTER);
+        ic.setBackground(circleBg(bgColor));
+        return ic;
+    }
+
     private void renderAccounts() {
         ui.post(() -> {
             accContainer.removeAllViews();
+            int okCnt = 0;
+            for (AccountStore.Account a : accounts) if ("ok".equals(a.status)) okCnt++;
+            accSubLabel.setText("共 " + accounts.size() + " 个账号（" + okCnt + " 个可用）· 长按或点右侧可移除");
+
             if (accounts.isEmpty()) {
-                TextView empty = new TextView(this);
-                empty.setText("暂无账号，点下方“内置登录添加”或“粘贴 Cookie”");
-                empty.setTextSize(13);
-                empty.setTextColor(Color.parseColor("#64748B"));
+                LinearLayout empty = new LinearLayout(this);
+                empty.setOrientation(LinearLayout.HORIZONTAL);
+                empty.setGravity(Gravity.CENTER_VERTICAL);
+                empty.setBackground(roundBg(COL_CARD, 14, 0));
+                empty.setPadding(dp(14), dp(14), dp(14), dp(14));
+                TextView tv = new TextView(this);
+                tv.setText("暂无账号，点上方「＋ 登录添加」或「粘贴 Cookie」添加夸克账号");
+                tv.setTextSize(13);
+                tv.setTextColor(COL_MUTED);
+                empty.addView(tv);
                 accContainer.addView(empty);
                 return;
             }
             for (AccountStore.Account a : accounts) {
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setBackground(roundBg(Color.parseColor("#F8FAFC"), 8, Color.parseColor("#E2E8F0")));
-                row.setPadding(dp(10), dp(8), dp(10), dp(8));
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setBackground(roundBg(COL_CARD, 14, 0));
+                row.setPadding(dp(12), dp(12), dp(12), dp(12));
                 LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                rp.bottomMargin = dp(6);
+                rp.bottomMargin = dp(8);
                 row.setLayoutParams(rp);
 
+                boolean ok = "ok".equals(a.status);
+                TextView circle = makeCircleIcon("👤", ok ? COL_CIRCLE_BLUE : Color.parseColor("#FEE2E2"), ok ? COL_BLUE_TEXT : Color.parseColor("#B91C1C"));
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(40), dp(40));
+                clp.rightMargin = dp(12);
+                row.addView(circle, clp);
+
+                LinearLayout info = new LinearLayout(this);
+                info.setOrientation(LinearLayout.VERTICAL);
                 TextView nick = new TextView(this);
                 nick.setText(a.nickname);
-                nick.setTextSize(14);
-                nick.setTextColor(Color.parseColor("#0F172A"));
-                row.addView(nick, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
+                nick.setTextSize(14.5f);
+                nick.setTextColor(COL_TEXT);
                 TextView st = new TextView(this);
-                boolean ok = "ok".equals(a.status);
-                st.setText(ok ? "✅ 可用" : "❌ 失效");
+                st.setText(ok ? "● 可用" : "● 已失效");
                 st.setTextSize(12);
                 st.setTextColor(ok ? Color.parseColor("#16A34A") : Color.parseColor("#DC2626"));
-                row.addView(st);
+                info.addView(nick);
+                info.addView(st);
+                row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-                row.setOnLongClickListener(v -> {
-                    new AlertDialog.Builder(this).setTitle("移除账号").setMessage("确定移除 " + a.nickname + "？")
-                            .setPositiveButton("移除", (d, w) -> { accounts.remove(a); store.save(accounts); renderAccounts(); })
-                            .setNegativeButton("取消", null).show();
-                    return true;
-                });
+                Button del = makePill("移除", "ghost", v -> confirmRemoveAccount(a));
+                row.addView(del);
+                row.setOnLongClickListener(v -> { confirmRemoveAccount(a); return true; });
                 accContainer.addView(row);
             }
         });
+    }
+
+    private void confirmRemoveAccount(AccountStore.Account a) {
+        new AlertDialog.Builder(this).setTitle("移除账号").setMessage("确定移除 " + a.nickname + "？")
+                .setPositiveButton("移除", (d, w) -> { accounts.remove(a); store.save(accounts); renderAccounts(); })
+                .setNegativeButton("取消", null).show();
     }
 
     @Override
@@ -484,7 +744,7 @@ public class MainActivity extends Activity {
         et.setHint("粘贴包含 __pus 和 __puus 的完整 Cookie");
         et.setMinLines(4);
         et.setTextSize(12);
-        new AlertDialog.Builder(this).setTitle("手动粘贴 Cookie").setView(et)
+        new AlertDialog.Builder(this).setTitle("粘贴 Cookie").setView(et)
                 .setPositiveButton("验证并添加", (d, w) -> {
                     String val = et.getText().toString().trim();
                     if (!val.isEmpty()) verifyAndSaveCookie(val, "（手动）");
@@ -538,11 +798,12 @@ public class MainActivity extends Activity {
         String raw = urlInput.getText().toString().trim();
         if (raw.isEmpty()) { Toast.makeText(this, "请先粘贴夸克分享链接", Toast.LENGTH_SHORT).show(); return; }
         AccountStore.Account acc = pickAccount();
-        if (acc == null) { Toast.makeText(this, "请先添加一个夸克账号", Toast.LENGTH_SHORT).show(); return; }
+        if (acc == null) { Toast.makeText(this, "请先到「账号」页添加夸克账号", Toast.LENGTH_SHORT).show(); selectTab(1); return; }
         QuarkApi.ShareParsed parsed;
         try { parsed = QuarkApi.parseShareUrl(raw, pwdInput.getText().toString()); }
         catch (Exception e) { Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show(); return; }
 
+        dirCountLabel.setText("正在解析分享…");
         bg.submit(() -> {
             try {
                 String ck = QuarkApi.refreshSession(acc.cookie);
@@ -550,12 +811,15 @@ public class MainActivity extends Activity {
                 QuarkApi.DetailResult dr = QuarkApi.shareDetail(tr.cookie, parsed.pwdId, tr.token, "0");
                 acc.cookie = dr.cookie; acc.status = "ok"; store.save(accounts);
                 sharePwdId = parsed.pwdId; sharePasscode = parsed.passcode; shareStoken = tr.token; sharePdirFid = "0";
-                dirStack.clear(); dirStack.add(new String[]{"0", "根目录"});
-                showFiles(dr.files, "根目录");
+                dirStack.clear(); dirStack.add(new String[]{"0", "夸克网盘"});
+                showFiles(dr.files, "夸克网盘", "夸克网盘");
                 log("分享解析成功，根目录 " + dr.files.size() + " 项");
             } catch (Exception e) {
                 log("解析失败：" + e.getMessage());
-                ui.post(() -> Toast.makeText(this, "解析失败：" + e.getMessage(), Toast.LENGTH_LONG).show());
+                ui.post(() -> {
+                    dirCountLabel.setText("解析失败");
+                    Toast.makeText(this, "解析失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                });
             }
         });
     }
@@ -578,7 +842,7 @@ public class MainActivity extends Activity {
             else { files++; bytes += f.size; }
         }
         if (dirs == 0 && files == 0) {
-            selFileLabel.setText("勾选文件或文件夹后点下载（点文件夹名可进入查看）");
+            selFileLabel.setText("勾选文件或文件夹后点下载（点文件夹行可进入查看）");
         } else if (dirs > 0) {
             selFileLabel.setText("已选 " + dirs + " 个文件夹 + " + files + " 个文件（自动递归子目录）");
         } else {
@@ -586,11 +850,14 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void showFiles(List<QuarkApi.ShareFile> files, String path) {
+    private void showFiles(List<QuarkApi.ShareFile> files, String title, String path) {
         ui.post(() -> {
             currentFiles = files;
             checkedFids.clear();
-            pathLabel.setText(path + " (" + files.size() + ")");
+            allCheckedFlag = false;
+            dirTitleLabel.setText(title);
+            dirCountLabel.setText("共 " + files.size() + " 项");
+            pathLabel.setText("📁 " + path);
             renderFileRows();
             updateSelHint();
         });
@@ -598,10 +865,30 @@ public class MainActivity extends Activity {
 
     private void renderFileRows() {
         fileContainer.removeAllViews();
+        if (sharePwdId == null) {
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.HORIZONTAL);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setBackground(roundBg(COL_CARD, 14, 0));
+            card.setPadding(dp(14), dp(16), dp(14), dp(16));
+            ImageView img = new ImageView(this);
+            img.setImageResource(R.mipmap.ic_launcher);
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(44), dp(44));
+            ilp.rightMargin = dp(12);
+            card.addView(img, ilp);
+            TextView tv = new TextView(this);
+            tv.setText("在上方粘贴夸克分享链接点「解析分享」，即可浏览文件并勾选多任务并行下载");
+            tv.setTextSize(13);
+            tv.setTextColor(COL_MUTED);
+            card.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            fileContainer.addView(card);
+            return;
+        }
         if (currentFiles.isEmpty()) {
             TextView tv = new TextView(this);
-            tv.setText("（空目录）");
-            tv.setTextColor(Color.parseColor("#64748B"));
+            tv.setText("（当前目录为空）");
+            tv.setTextColor(COL_MUTED);
+            tv.setPadding(dp(4), dp(12), dp(4), dp(12));
             fileContainer.addView(tv);
             return;
         }
@@ -609,14 +896,11 @@ public class MainActivity extends Activity {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(6), dp(6), dp(10), dp(6));
+            row.setPadding(dp(8), dp(10), dp(12), dp(10));
             boolean checked = checkedFids.contains(f.fid);
-            row.setBackground(roundBg(
-                    Color.parseColor(checked ? "#EFF6FF" : "#F8FAFC"),
-                    8,
-                    Color.parseColor(checked ? "#2563EB" : "#E2E8F0")));
+            row.setBackground(roundBg(checked ? COL_CARD_CHECKED : COL_CARD, 14, checked ? Color.parseColor("#93B4F8") : 0));
             LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rp.bottomMargin = dp(6);
+            rp.bottomMargin = dp(8);
             row.setLayoutParams(rp);
 
             CheckBox cb = new CheckBox(this);
@@ -624,31 +908,44 @@ public class MainActivity extends Activity {
             cb.setOnCheckedChangeListener((btn, isChecked) -> {
                 if (isChecked) checkedFids.add(f.fid);
                 else checkedFids.remove(f.fid);
-                row.setBackground(roundBg(
-                        Color.parseColor(isChecked ? "#EFF6FF" : "#F8FAFC"),
-                        8,
-                        Color.parseColor(isChecked ? "#2563EB" : "#E2E8F0")));
+                row.setBackground(roundBg(isChecked ? COL_CARD_CHECKED : COL_CARD, 14, isChecked ? Color.parseColor("#93B4F8") : 0));
                 updateSelHint();
             });
             row.addView(cb);
 
+            TextView circle = makeCircleIcon(f.isDir ? "📁" : "📄", f.isDir ? COL_CIRCLE_BLUE : COL_CIRCLE_GRAY, COL_TEXT);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(38), dp(38));
+            clp.leftMargin = dp(2);
+            clp.rightMargin = dp(12);
+            row.addView(circle, clp);
+
+            LinearLayout info = new LinearLayout(this);
+            info.setOrientation(LinearLayout.VERTICAL);
             TextView name = new TextView(this);
-            name.setText((f.isDir ? "📁 " : "📄 ") + f.fileName);
-            name.setTextSize(13);
-            name.setTextColor(Color.parseColor("#0F172A"));
-            name.setPadding(dp(4), dp(4), dp(8), dp(4));
-            name.setOnClickListener(v -> {
+            name.setText(f.fileName);
+            name.setTextSize(14);
+            name.setTextColor(COL_TEXT);
+            name.setSingleLine(true);
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            TextView sub = new TextView(this);
+            sub.setText(f.isDir ? "文件夹" : DownloadEngine.human(f.size));
+            sub.setTextSize(12);
+            sub.setTextColor(COL_MUTED);
+            info.addView(name);
+            info.addView(sub);
+            info.setOnClickListener(v -> {
                 if (f.isDir) enterDir(f);
                 else cb.setChecked(!cb.isChecked());
             });
-            row.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            TextView sz = new TextView(this);
-            sz.setText(f.isDir ? "打开 >" : DownloadEngine.human(f.size));
-            sz.setTextSize(12);
-            sz.setTextColor(Color.parseColor(f.isDir ? "#2563EB" : "#64748B"));
-            sz.setOnClickListener(v -> { if (f.isDir) enterDir(f); else cb.setChecked(!cb.isChecked()); });
-            row.addView(sz);
+            TextView right = new TextView(this);
+            right.setText(f.isDir ? "›" : "⋮");
+            right.setTextSize(20);
+            right.setTextColor(COL_MUTED);
+            right.setPadding(dp(8), 0, dp(2), 0);
+            right.setOnClickListener(v -> { if (f.isDir) enterDir(f); else cb.setChecked(!cb.isChecked()); });
+            row.addView(right);
 
             fileContainer.addView(row);
         }
@@ -666,8 +963,8 @@ public class MainActivity extends Activity {
                 dirStack.add(new String[]{dir.fid, dir.fileName});
                 sharePdirFid = dir.fid;
                 StringBuilder sb = new StringBuilder();
-                for (int i = 0; i < dirStack.size(); i++) { if (i > 0) sb.append("/"); sb.append(dirStack.get(i)[1]); }
-                showFiles(dr.files, sb.toString());
+                for (int i = 0; i < dirStack.size(); i++) { if (i > 0) sb.append(" / "); sb.append(dirStack.get(i)[1]); }
+                showFiles(dr.files, dir.fileName, sb.toString());
             } catch (Exception e) { log("进入目录失败：" + e.getMessage()); }
         });
     }
@@ -677,16 +974,16 @@ public class MainActivity extends Activity {
         AccountStore.Account acc = pickAccount();
         if (acc == null) return;
         dirStack.remove(dirStack.size() - 1);
-        String fid = dirStack.get(dirStack.size() - 1)[0];
+        String[] top = dirStack.get(dirStack.size() - 1);
         bg.submit(() -> {
             try {
                 String ck = QuarkApi.refreshSession(acc.cookie);
-                QuarkApi.DetailResult dr = QuarkApi.shareDetail(ck, sharePwdId, shareStoken, fid);
+                QuarkApi.DetailResult dr = QuarkApi.shareDetail(ck, sharePwdId, shareStoken, top[0]);
                 acc.cookie = dr.cookie; store.save(accounts);
-                sharePdirFid = fid;
+                sharePdirFid = top[0];
                 StringBuilder sb = new StringBuilder();
-                for (int i = 0; i < dirStack.size(); i++) { if (i > 0) sb.append("/"); sb.append(dirStack.get(i)[1]); }
-                showFiles(dr.files, sb.toString());
+                for (int i = 0; i < dirStack.size(); i++) { if (i > 0) sb.append(" / "); sb.append(dirStack.get(i)[1]); }
+                showFiles(dr.files, top[1], sb.toString());
             } catch (Exception e) { log("返回上级失败：" + e.getMessage()); }
         });
     }
@@ -694,7 +991,7 @@ public class MainActivity extends Activity {
     private void enqueueSelected(boolean allInDir) {
         if (sharePwdId == null || shareStoken == null) { Toast.makeText(this, "请先解析分享链接", Toast.LENGTH_SHORT).show(); return; }
         AccountStore.Account acc = pickAccount();
-        if (acc == null) { Toast.makeText(this, "请先添加账号", Toast.LENGTH_SHORT).show(); return; }
+        if (acc == null) { Toast.makeText(this, "请先添加账号", Toast.LENGTH_SHORT).show(); selectTab(1); return; }
         List<QuarkApi.ShareFile> targets = new ArrayList<>();
         for (QuarkApi.ShareFile f : currentFiles) {
             if (allInDir || checkedFids.contains(f.fid)) targets.add(f);
@@ -731,7 +1028,10 @@ public class MainActivity extends Activity {
                 }
                 log("已加入下载队列：" + added + " 个文件");
                 renderQueueList();
-                ui.post(this::startQueueIfNeeded);
+                ui.post(() -> {
+                    selectTab(2);
+                    startQueueIfNeeded();
+                });
             } catch (Exception e) {
                 log("扫描入队失败：" + e.getMessage());
                 ui.post(() -> Toast.makeText(this, "扫描失败：" + e.getMessage(), Toast.LENGTH_LONG).show());
@@ -748,41 +1048,54 @@ public class MainActivity extends Activity {
             List<DownloadEngine.TaskItem> snap;
             synchronized (queue) { snap = new ArrayList<>(queue); }
             if (snap.isEmpty()) {
+                LinearLayout empty = new LinearLayout(this);
+                empty.setOrientation(LinearLayout.HORIZONTAL);
+                empty.setGravity(Gravity.CENTER_VERTICAL);
+                empty.setBackground(roundBg(COL_CARD, 14, 0));
+                empty.setPadding(dp(14), dp(16), dp(14), dp(16));
                 TextView tv = new TextView(this);
-                tv.setText("暂无下载任务，在上方勾选文件或文件夹即可一键加入并发队列");
-                tv.setTextSize(12.5f);
-                tv.setTextColor(Color.parseColor("#64748B"));
-                queueContainer.addView(tv);
+                tv.setText("暂无下载任务，前往底部「解析」页勾选文件或文件夹即可一键并行下载");
+                tv.setTextSize(13);
+                tv.setTextColor(COL_MUTED);
+                empty.addView(tv);
+                queueContainer.addView(empty);
                 return;
             }
             for (DownloadEngine.TaskItem t : snap) {
                 LinearLayout row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.VERTICAL);
-                row.setBackground(roundBg(Color.parseColor("#F8FAFC"), 8, Color.parseColor("#E2E8F0")));
-                row.setPadding(dp(10), dp(8), dp(10), dp(8));
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setBackground(roundBg(COL_CARD, 14, 0));
+                row.setPadding(dp(12), dp(12), dp(14), dp(12));
                 LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                rp.bottomMargin = dp(6);
+                rp.bottomMargin = dp(8);
                 row.setLayoutParams(rp);
 
+                TextView circle = makeCircleIcon("📄", COL_CIRCLE_BLUE, COL_BLUE_TEXT);
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(38), dp(38));
+                clp.rightMargin = dp(12);
+                row.addView(circle, clp);
+
+                LinearLayout mid = new LinearLayout(this);
+                mid.setOrientation(LinearLayout.VERTICAL);
                 TextView title = new TextView(this);
                 title.setText(t.displayPath());
-                title.setTextSize(13);
-                title.setTextColor(Color.parseColor("#0F172A"));
+                title.setTextSize(13.5f);
+                title.setTextColor(COL_TEXT);
                 title.setSingleLine(true);
-                row.addView(title);
-
-                LinearLayout sub = new LinearLayout(this);
-                sub.setOrientation(LinearLayout.HORIZONTAL);
-                sub.setPadding(0, dp(3), 0, 0);
+                title.setEllipsize(TextUtils.TruncateAt.MIDDLE);
                 TextView info = new TextView(this);
-                info.setTextSize(11.5f);
-                info.setTextColor(Color.parseColor("#475569"));
+                info.setTextSize(12);
+                info.setTextColor(COL_MUTED);
+                mid.addView(title);
+                mid.addView(info);
+                row.addView(mid, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
                 TextView st = new TextView(this);
-                st.setTextSize(11.5f);
+                st.setTextSize(12);
                 st.setTypeface(null, Typeface.BOLD);
-                sub.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                sub.addView(st);
-                row.addView(sub);
+                st.setPadding(dp(8), 0, 0, 0);
+                row.addView(st);
 
                 queueRowViews.put(t.id, new TextView[]{info, st});
                 updateQueueRow(t);
@@ -817,8 +1130,8 @@ public class MainActivity extends Activity {
             pair[1].setText(t.status);
             if ("✅ 完成".equals(t.status)) pair[1].setTextColor(Color.parseColor("#16A34A"));
             else if ("❌ 失败".equals(t.status)) pair[1].setTextColor(Color.parseColor("#DC2626"));
-            else if ("下载中".equals(t.status)) pair[1].setTextColor(Color.parseColor("#2563EB"));
-            else pair[1].setTextColor(Color.parseColor("#64748B"));
+            else if ("下载中".equals(t.status)) pair[1].setTextColor(COL_PRIMARY);
+            else pair[1].setTextColor(COL_MUTED);
         });
     }
 
@@ -836,7 +1149,7 @@ public class MainActivity extends Activity {
 
     private void startQueueIfNeeded() {
         if (queueRunning) return;
-        if (accounts.isEmpty()) { Toast.makeText(this, "请先添加账号", Toast.LENGTH_SHORT).show(); return; }
+        if (accounts.isEmpty()) { Toast.makeText(this, "请先到「账号」页添加账号", Toast.LENGTH_SHORT).show(); selectTab(1); return; }
         boolean hasTodo = false;
         synchronized (queue) {
             for (DownloadEngine.TaskItem t : queue) { if (!t.isCompleted()) { hasTodo = true; break; } }
@@ -879,7 +1192,6 @@ public class MainActivity extends Activity {
                 Set<String> badAccs = ConcurrentHashMap.newKeySet();
                 AtomicBoolean speedTested = new AtomicBoolean(false);
 
-                // 动态多任务并行消费者池：支持边下边解析新链接、随时追加新任务立刻并行开跑！
                 final int[] activeWorkers = {0};
                 ExecutorService workerPool = Executors.newFixedThreadPool(fPar);
                 List<Future<?>> workerFuts = new ArrayList<>();
