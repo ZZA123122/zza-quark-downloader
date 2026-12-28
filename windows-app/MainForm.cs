@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace QuarkPoolDownloader;
 
@@ -198,14 +199,24 @@ public class MainForm : Form
         try
         {
             if (!File.Exists(_accountsFile)) return [];
-            string json = File.ReadAllText(_accountsFile);
-            if (json.TrimStart().StartsWith("{"))
+            var root = JsonNode.Parse(File.ReadAllText(_accountsFile));
+            JsonArray? arr = root is JsonObject obj ? obj["accounts"]?.AsArray() : root?.AsArray();
+            if (arr == null) return [];
+            var list = new List<AccountRecord>();
+            foreach (var item in arr)
             {
-                using var doc = JsonDocument.Parse(json);
-                if (doc.RootElement.TryGetProperty("accounts", out var arr))
-                    return JsonSerializer.Deserialize<List<AccountRecord>>(arr.GetRawText()) ?? [];
+                if (item is not JsonObject o) continue;
+                list.Add(new AccountRecord
+                {
+                    id = o["id"]?.ToString() ?? Guid.NewGuid().ToString("N")[..12],
+                    nickname = o["nickname"]?.ToString() ?? "",
+                    cookie = o["cookie"]?.ToString() ?? "",
+                    status = o["status"]?.ToString() ?? "unknown",
+                    created = long.TryParse(o["created"]?.ToString(), out var c) ? c : 0,
+                    last_check = long.TryParse(o["last_check"]?.ToString(), out var lc) ? lc : 0
+                });
             }
-            return JsonSerializer.Deserialize<List<AccountRecord>>(json) ?? [];
+            return list;
         }
         catch { return []; }
     }
@@ -214,8 +225,21 @@ public class MainForm : Form
     {
         List<AccountRecord> snap;
         lock (_accLock) snap = _accounts.ToList();
+        var arr = new JsonArray();
+        foreach (var a in snap)
+        {
+            arr.Add(new JsonObject
+            {
+                ["id"] = a.id,
+                ["nickname"] = a.nickname,
+                ["cookie"] = a.cookie,
+                ["status"] = a.status,
+                ["created"] = a.created,
+                ["last_check"] = a.last_check
+            });
+        }
         string tmp = _accountsFile + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(snap, new JsonSerializerOptions { WriteIndented = true }));
+        File.WriteAllText(tmp, arr.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
         File.Move(tmp, _accountsFile, true);
     }
 

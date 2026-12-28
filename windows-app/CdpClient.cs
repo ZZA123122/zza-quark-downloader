@@ -23,7 +23,7 @@ public static class CdpClient
 
     private static async Task<JsonObject> CallAsync(ClientWebSocket ws, string method, int id, CancellationToken ct)
     {
-        string payload = JsonSerializer.Serialize(new { id, method, @params = new { } });
+        string payload = new JsonObject { ["id"] = id, ["method"] = method, ["params"] = new JsonObject() }.ToJsonString();
         byte[] bytes = Encoding.UTF8.GetBytes(payload);
         await ws.SendAsync(bytes, WebSocketMessageType.Text, true, ct);
 
@@ -84,7 +84,7 @@ public static class CdpClient
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
             using var ws = await ConnectAsync(port, cts.Token);
-            string payload = JsonSerializer.Serialize(new { id = 1, method = "Browser.close", @params = new { } });
+            string payload = new JsonObject { ["id"] = 1, ["method"] = "Browser.close", ["params"] = new JsonObject() }.ToJsonString();
             await ws.SendAsync(Encoding.UTF8.GetBytes(payload), WebSocketMessageType.Text, true, cts.Token);
         }
         catch { }

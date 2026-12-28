@@ -140,7 +140,7 @@ public static class QuarkApi
         Dictionary<string, string> cookieDict,
         HttpMethod method,
         string url,
-        object? jsonBody = null,
+        JsonObject? jsonBody = null,
         string ua = ApiUa,
         CancellationToken ct = default)
     {
@@ -152,7 +152,7 @@ public static class QuarkApi
         req.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
         if (jsonBody != null)
         {
-            string body = JsonSerializer.Serialize(jsonBody);
+            string body = jsonBody.ToJsonString();
             req.Content = new StringContent(body, Encoding.UTF8, "application/json");
         }
 
@@ -242,7 +242,7 @@ public static class QuarkApi
         var d = CookieToDict(cookie);
         var (dt, ms) = Now();
         string url = $"{BaseUrl}/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc&uc_param_str=&__dt={dt}&__t={ms}";
-        var (j, _) = await RequestAsync(d, HttpMethod.Post, url, new { pwd_id = pwdId, passcode }, ct: ct);
+        var (j, _) = await RequestAsync(d, HttpMethod.Post, url, new JsonObject { ["pwd_id"] = pwdId, ["passcode"] = passcode }, ct: ct);
         Check(j, "获取分享令牌");
         string stoken = j["data"]?["stoken"]?.ToString() ?? "";
         if (string.IsNullOrEmpty(stoken))
@@ -296,11 +296,11 @@ public static class QuarkApi
     {
         var d = CookieToDict(cookie);
         long sec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var (j, _) = await RequestAsync(d, HttpMethod.Post, AccelUrl, new
+        var (j, _) = await RequestAsync(d, HttpMethod.Post, AccelUrl, new JsonObject
         {
-            conversation_id = "300000" + sec,
-            conversation_type = 3,
-            msg_id = sec + "000"
+            ["conversation_id"] = "300000" + sec,
+            ["conversation_type"] = 3,
+            ["msg_id"] = sec + "000"
         }, ua: ClientUa, ct: ct);
         string tok = j["data"]?["token"]?.ToString() ?? "";
         if (string.IsNullOrEmpty(tok))
@@ -320,14 +320,14 @@ public static class QuarkApi
 
         var d = CookieToDict(cookie);
         string url = $"{BaseUrl}/1/clouddrive/file/download?pr=ucpro&fr=pc&sys=win32&ve=6.9.7.761";
-        var (j, _) = await RequestAsync(d, HttpMethod.Post, url, new
+        var (j, _) = await RequestAsync(d, HttpMethod.Post, url, new JsonObject
         {
-            fids = new[] { fid },
-            fids_token = new[] { fidToken },
-            pwd_id = pwdId,
-            stoken,
-            speedup_session = "",
-            token = accel
+            ["fids"] = new JsonArray(fid),
+            ["fids_token"] = new JsonArray(fidToken),
+            ["pwd_id"] = pwdId,
+            ["stoken"] = stoken,
+            ["speedup_session"] = "",
+            ["token"] = accel
         }, ua: ClientUa, ct: ct);
 
         int? code = GetInt(j, "code");
