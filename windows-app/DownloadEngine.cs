@@ -29,6 +29,7 @@ public class DownloadTaskItem
     public double SpeedBps { get; set; }
     public string Status { get; set; } = "排队中"; // 排队中 / 取直链 / 下载中 / 合并中 / ✅ 完成 / ⏸ 已停止 / ❌ 失败
     public string ErrorMsg { get; set; } = "";
+    public CancellationTokenSource? TaskCts { get; set; }
     public bool IsCompleted => Status == "✅ 完成";
     public bool IsRunning => Status is "取直链" or "下载中" or "合并中";
 }

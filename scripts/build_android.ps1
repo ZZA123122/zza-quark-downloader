@@ -33,8 +33,9 @@ if (-not (Test-Path $ks)) {
   & keytool -genkeypair -v -keystore $ks -storepass zza123122 -keypass zza123122 -alias zza `
     -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=zza, OU=Dev, O=QuarkDownloader, L=CN, S=CN, C=CN"
 }
-$finalApk = Join-Path $outDir 'zza夸克下载器.apk'
+$finalApk = Join-Path $outDir 'ZZA夸克下载器.apk'
 & "$bt\apksigner.bat" sign --ks $ks --ks-key-alias zza --ks-pass pass:zza123122 --key-pass pass:zza123122 --out $finalApk "$build\aligned.apk"
 & "$bt\apksigner.bat" verify $finalApk
 
 Write-Host "Build OK: $finalApk" -ForegroundColor Green
+

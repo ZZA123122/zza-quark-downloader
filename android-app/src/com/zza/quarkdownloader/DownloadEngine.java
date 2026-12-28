@@ -53,6 +53,7 @@ public class DownloadEngine {
         public volatile double speedBps;
         public volatile String status = "排队中";
         public volatile String errorMsg = "";
+        public final AtomicBoolean taskCancelled = new AtomicBoolean(false);
 
         public String displayPath() {
             return (relativeDir == null || relativeDir.isEmpty()) ? fileName : (relativeDir + "/" + fileName);

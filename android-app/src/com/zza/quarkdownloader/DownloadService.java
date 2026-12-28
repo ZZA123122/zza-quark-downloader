@@ -47,7 +47,7 @@ public class DownloadService extends Service {
         String title = intent.getStringExtra("title");
         String text = intent.getStringExtra("text");
         int progress = intent.getIntExtra("progress", 0);
-        if (title == null) title = "zza夸克下载器";
+        if (title == null) title = "ZZA夸克下载器";
         if (text == null) text = "正在下载…";
 
         Notification notif = buildNotif(title, text, progress);

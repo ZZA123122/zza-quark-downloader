@@ -29,6 +29,7 @@ public class MainForm : Form
     private readonly object _queueLock = new();
     private readonly List<DownloadTaskItem> _queue = [];
     private readonly Dictionary<string, ListViewItem> _queueRowMap = [];
+    private readonly SemaphoreSlim _queueSignal = new(0);
     private CancellationTokenSource? _queueCts;
     private bool _queueRunning = false;
     private long _windowBytes = 0;
@@ -89,7 +90,8 @@ public class MainForm : Form
         _edgePath = FindEdge();
         _accounts = LoadAccounts();
 
-        Text = "zza夸克下载器 v3.0 · 多任务多线程 + 文件夹递归下载";
+        Text = "ZZA夸克下载器 · 多任务并行 + 文件夹递归高速下载";
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
         Size = new Size(1120, 860);
         MinimumSize = new Size(980, 760);
         StartPosition = FormStartPosition.CenterScreen;
@@ -106,7 +108,7 @@ public class MainForm : Form
 
         Log($"数据目录：{_appDir}");
         Log($"默认保存：{_defaultOut}");
-        Log("v3.0 就绪：支持勾选文件夹递归下载 + 多任务多账号多线程并行！");
+        Log("ZZA夸克下载器就绪：支持边下边加新分享链接、多任务多账号并行 + 整文件夹递归下载！");
         if (_edgePath == null)
             Log("提示：未找到 Microsoft Edge，可使用“手动粘贴 Cookie”添加账号");
 
@@ -272,7 +274,7 @@ public class MainForm : Form
         };
         titleStack.Controls.Add(new Label
         {
-            Text = "zza夸克下载器 v3.0",
+            Text = "ZZA夸克下载器",
             Font = new Font("Microsoft YaHei UI", 13.5f, FontStyle.Bold),
             ForeColor = Color.White,
             AutoSize = true,
@@ -280,7 +282,7 @@ public class MainForm : Form
         });
         titleStack.Controls.Add(new Label
         {
-            Text = "多任务并行 · 多账号多线程分片 · 文件夹递归下载",
+            Text = "多任务并行队列 · 多账号多线程分片 · 文件夹递归下载",
             Font = new Font("Microsoft YaHei UI", 9f),
             ForeColor = Color.FromArgb(191, 219, 254),
             AutoSize = true,
@@ -529,14 +531,14 @@ public class MainForm : Form
         var btnsFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false, Margin = Padding.Empty, Padding = new Padding(0, 2, 0, 0) };
         var btnOpen2 = MakeBtn("打开目录", (_, _) => OpenOutDir(), height: 32);
         btnOpen2.Margin = Padding.Empty;
-        var btnClearAll = MakeBtn("清空队列", (_, _) => ClearQueue(false), "danger", height: 32);
         var btnClearDone = MakeBtn("清理已完成", (_, _) => ClearQueue(true), height: 32);
-        var btnRetry = MakeBtn("重试失败项", (_, _) => RetryFailed(), height: 32);
+        var btnCancelSel = MakeBtn("取消所选", (_, _) => CancelSelectedTasks(), "danger", height: 32);
+        var btnRetry = MakeBtn("重试失败", (_, _) => RetryFailed(), height: 32);
         _stopQueueBtn = MakeBtn("暂停全部", (_, _) => StopQueue(), "danger", height: 32);
         _stopQueueBtn.Enabled = false;
         _startQueueBtn = MakeBtn("开始 / 继续队列", (_, _) => StartQueueIfNeeded(), "primary", height: 32);
 
-        btnsFlow.Controls.AddRange([btnOpen2, btnClearAll, btnClearDone, btnRetry, _stopQueueBtn, _startQueueBtn]);
+        btnsFlow.Controls.AddRange([btnOpen2, btnClearDone, btnCancelSel, btnRetry, _stopQueueBtn, _startQueueBtn]);
         bar.Controls.Add(btnsFlow, 1, 0);
         ctrlLayout.Controls.Add(bar, 0, 0);
 
@@ -566,6 +568,13 @@ public class MainForm : Form
         _queueList.Columns.Add("实时速度", 115, HorizontalAlignment.Right);
         _queueList.Columns.Add("状态", 110);
         _queueList.Resize += (_, _) => FitListViewColumns(_queueList, [110, 95, 115, 110]);
+        var ctxMenu = new ContextMenuStrip();
+        ctxMenu.Items.Add("停止所选任务", null, (_, _) => CancelSelectedTasks());
+        ctxMenu.Items.Add("重试所选任务", null, (_, _) => RetrySelectedTasks());
+        ctxMenu.Items.Add("打开所在目录", null, (_, _) => OpenSelectedTaskDir());
+        ctxMenu.Items.Add(new ToolStripSeparator());
+        ctxMenu.Items.Add("清空全部队列", null, (_, _) => ClearQueue(false));
+        _queueList.ContextMenuStrip = ctxMenu;
         grpList.Controls.Add(_queueList);
         root.Controls.Add(grpList, 0, 1);
 
@@ -1056,6 +1065,10 @@ public class MainForm : Form
                 }
             }
             Log($"已加入下载队列：{added} 个文件（共 {DownloadEngine.HumanSize(items.Sum(x => x.TotalBytes))}）");
+            if (added > 0)
+            {
+                for (int i = 0; i < added; i++) _queueSignal.Release();
+            }
             _tabs.SelectedTab = _tabQueue;
             StartQueueIfNeeded();
         }
@@ -1250,30 +1263,49 @@ public class MainForm : Form
                     return list;
                 }
 
-                // 3. 多任务并行消费队列（支持动态新加入的任务！）
-                using var taskSem = new SemaphoreSlim(Math.Max(1, maxParallel));
-                var runningTasks = new List<Task>();
-
-                while (!ct.IsCancellationRequested)
+                // 3. 动态多任务并行消费者池：支持边下载边追加新分享链接任务，空闲 Worker 立刻抢单并行开跑！
+                int activeWorkers = 0;
+                var workers = Enumerable.Range(0, Math.Max(1, maxParallel)).Select(workerId => Task.Run(async () =>
                 {
-                    DownloadTaskItem? next = null;
-                    lock (_queueLock)
+                    while (!ct.IsCancellationRequested)
                     {
-                        next = _queue.FirstOrDefault(t => t.Status is "排队中" or "⏸ 已停止");
-                        if (next != null) next.Status = "取直链";
-                    }
-                    if (next == null) break;
+                        DownloadTaskItem? taskItem = null;
+                        bool allIdleAndEmpty = false;
+                        lock (_queueLock)
+                        {
+                            taskItem = _queue.FirstOrDefault(t => t.Status is "排队中" or "⏸ 已停止");
+                            if (taskItem != null)
+                            {
+                                taskItem.Status = "取直链";
+                                activeWorkers++;
+                            }
+                            else if (activeWorkers == 0)
+                            {
+                                allIdleAndEmpty = true;
+                            }
+                        }
 
-                    UpdateQueueRowUi(next);
-                    await taskSem.WaitAsync(ct);
-                    var taskItem = next;
-                    runningTasks.Add(Task.Run(async () =>
-                    {
+                        if (allIdleAndEmpty)
+                        {
+                            _queueSignal.Release(); // 唤醒其他可能在等待的 worker 一并优雅结束
+                            break;
+                        }
+
+                        if (taskItem == null)
+                        {
+                            // 其他 worker 正在下载中，等待有新任务追加或任务结束
+                            try { await _queueSignal.WaitAsync(TimeSpan.FromMilliseconds(400), ct); }
+                            catch (OperationCanceledException) { break; }
+                            continue;
+                        }
+
+                        UpdateQueueRowUi(taskItem);
+                        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        taskItem.TaskCts = linkedCts;
                         try
                         {
                             var lanes = await BuildLanesForTaskAsync(taskItem);
                             if (lanes.Count == 0) throw new Exception("没有可用账号直链");
-                            // 合理分配每任务并发数，防止多任务叠加把总并发撑爆
                             int totalBudget = Math.Max(1, perAccConn * lanes.Count);
                             int perFileConn = Math.Max(2, totalBudget / Math.Min(maxParallel, 2));
                             await DownloadEngine.DownloadFileAsync(
@@ -1281,7 +1313,7 @@ public class MainForm : Form
                                 Log,
                                 UpdateQueueRowUi,
                                 delta => Interlocked.Add(ref _windowBytes, delta),
-                                ct);
+                                linkedCts.Token);
                         }
                         catch (OperationCanceledException)
                         {
@@ -1299,12 +1331,14 @@ public class MainForm : Form
                         }
                         finally
                         {
-                            taskSem.Release();
+                            taskItem.TaskCts = null;
+                            lock (_queueLock) activeWorkers--;
+                            _queueSignal.Release();
                         }
-                    }, ct));
-                }
+                    }
+                }, ct)).ToList();
 
-                await Task.WhenAll(runningTasks);
+                await Task.WhenAll(workers);
                 SaveAccounts();
                 RenderAccounts();
                 Log("当前队列所有任务已处理完毕！");
@@ -1363,9 +1397,70 @@ public class MainForm : Form
         }
         if (count > 0)
         {
-            Log($"已重置 {count} 个失败/暂停任务，重新开始下载");
+            for (int i = 0; i < count; i++) _queueSignal.Release();
+            Log($"已重置 {count} 个失败/暂停任务，重新加入并行下载");
             StartQueueIfNeeded();
         }
+    }
+
+    private void CancelSelectedTasks()
+    {
+        if (_queueList.SelectedItems.Count == 0) return;
+        var ids = _queueList.SelectedItems.Cast<ListViewItem>().Select(i => i.Tag?.ToString() ?? "").ToHashSet();
+        int cnt = 0;
+        lock (_queueLock)
+        {
+            foreach (var t in _queue.Where(x => ids.Contains(x.Id)))
+            {
+                if (t.IsRunning && t.TaskCts != null)
+                {
+                    try { t.TaskCts.Cancel(); } catch { }
+                    cnt++;
+                }
+                else if (t.Status == "排队中")
+                {
+                    t.Status = "⏸ 已停止";
+                    UpdateQueueRowUi(t);
+                    cnt++;
+                }
+            }
+        }
+        if (cnt > 0) Log($"已停止所选的 {cnt} 个任务（已完成分片保留可续传）");
+    }
+
+    private void RetrySelectedTasks()
+    {
+        if (_queueList.SelectedItems.Count == 0) return;
+        var ids = _queueList.SelectedItems.Cast<ListViewItem>().Select(i => i.Tag?.ToString() ?? "").ToHashSet();
+        int cnt = 0;
+        lock (_queueLock)
+        {
+            foreach (var t in _queue.Where(x => ids.Contains(x.Id) && !x.IsRunning && !x.IsCompleted))
+            {
+                t.Status = "排队中";
+                t.ErrorMsg = "";
+                UpdateQueueRowUi(t);
+                cnt++;
+            }
+        }
+        if (cnt > 0)
+        {
+            for (int i = 0; i < cnt; i++) _queueSignal.Release();
+            StartQueueIfNeeded();
+        }
+    }
+
+    private void OpenSelectedTaskDir()
+    {
+        if (_queueList.SelectedItems.Count == 0) { OpenOutDir(); return; }
+        string id = _queueList.SelectedItems[0].Tag?.ToString() ?? "";
+        string? path = null;
+        lock (_queueLock) path = _queue.FirstOrDefault(x => x.Id == id)?.OutPath;
+        string? dir = !string.IsNullOrEmpty(path) ? Path.GetDirectoryName(path) : null;
+        if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+            Process.Start(new ProcessStartInfo("explorer.exe", dir) { UseShellExecute = true });
+        else
+            OpenOutDir();
     }
 
     private void ClearQueue(bool onlyCompleted)

@@ -211,12 +211,12 @@ public class MainActivity extends Activity {
         header.setBackgroundColor(Color.parseColor("#172554"));
         header.setPadding(dp(16), dp(14), dp(16), dp(14));
         TextView title = new TextView(this);
-        title.setText("zza夸克下载器 v3.0 · 手机专业版");
+        title.setText("ZZA夸克下载器 · 多任务并行版");
         title.setTextColor(Color.WHITE);
         title.setTextSize(18);
         title.setTypeface(null, Typeface.BOLD);
         headerStats = new TextView(this);
-        headerStats.setText("总速度：0.0 B/s  ·  队列：0/0  ·  多任务+文件夹递归");
+        headerStats.setText("总速度：0.0 B/s  ·  队列：0/0  ·  边下边加多任务并行");
         headerStats.setTextColor(Color.parseColor("#93C5FD"));
         headerStats.setTextSize(12);
         headerStats.setPadding(0, dp(3), 0, 0);
@@ -321,7 +321,7 @@ public class MainActivity extends Activity {
         body.addView(cardShare);
 
         // ③ 多任务并行队列 & 并发参数
-        LinearLayout cardQueue = makeCard("③ 多任务并发下载队列（保存至 Download/QuarkDownloader）");
+        LinearLayout cardQueue = makeCard("③ 多任务并发下载队列（点击单个任务可停止/重试）");
         LinearLayout paramRow = new LinearLayout(this);
         paramRow.setOrientation(LinearLayout.HORIZONTAL);
         paramRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -420,7 +420,7 @@ public class MainActivity extends Activity {
             if (queueRunning) {
                 statusLabel.setText(String.format(Locale.US, "总进度 %.1f%% · %s / %s · %s",
                         pct, DownloadEngine.human(doneBytes), DownloadEngine.human(totalBytes), spdStr));
-                sendService(DownloadService.ACTION_UPDATE, "zza夸克下载器 (" + done + "/" + total + ")",
+                sendService(DownloadService.ACTION_UPDATE, "ZZA夸克下载器 (" + done + "/" + total + ")",
                         String.format(Locale.US, "%.1f%% · %s", pct, spdStr), (int) pct);
             }
         }
@@ -786,6 +786,22 @@ public class MainActivity extends Activity {
 
                 queueRowViews.put(t.id, new TextView[]{info, st});
                 updateQueueRow(t);
+                row.setOnClickListener(v -> {
+                    boolean running = "下载中".equals(t.status) || "取直链".equals(t.status) || "合并中".equals(t.status);
+                    if (running) {
+                        new AlertDialog.Builder(this).setTitle(t.fileName).setMessage("停止此单个任务？（已下分片保留可续传）")
+                                .setPositiveButton("停止该任务", (d, w) -> { t.taskCancelled.set(true); log("[单任务停止] " + t.displayPath()); })
+                                .setNegativeButton("取消", null).show();
+                    } else if ("❌ 失败".equals(t.status) || "⏸ 已停止".equals(t.status)) {
+                        new AlertDialog.Builder(this).setTitle(t.fileName).setMessage("重新将此任务加入并行下载？")
+                                .setPositiveButton("立即重试", (d, w) -> {
+                                    t.taskCancelled.set(false);
+                                    t.status = "排队中";
+                                    updateQueueRow(t);
+                                    startQueueIfNeeded();
+                                }).setNegativeButton("取消", null).show();
+                    }
+                });
                 queueContainer.addView(row);
             }
         });
@@ -837,7 +853,7 @@ public class MainActivity extends Activity {
         queueCancelled = new AtomicBoolean(false);
         startQueueBtn.setEnabled(false);
         stopQueueBtn.setEnabled(true);
-        sendService(DownloadService.ACTION_START, "zza夸克下载器", "多任务并发下载中…", 0);
+        sendService(DownloadService.ACTION_START, "ZZA夸克下载器", "多任务并行下载中…", 0);
 
         bg.submit(() -> {
             try {
@@ -850,7 +866,7 @@ public class MainActivity extends Activity {
                     if (prev == null || a.cookie.length() > prev.cookie.length()) uniq.put(key, a);
                 }
                 List<AccountStore.Account> uniqueAccs = new ArrayList<>(uniq.values());
-                log("启动多任务并发：" + uniqueAccs.size() + " 账号 · " + fPar + " 任务并行 · 每号 " + fPer + " 线程");
+                log("启动动态多任务并行池：" + uniqueAccs.size() + " 账号 · " + fPar + " 任务并行 · 每号 " + fPer + " 线程");
 
                 ConcurrentHashMap<String, String> stokenCache = new ConcurrentHashMap<>();
                 ConcurrentHashMap<String, Map<String, String>> dirCache = new ConcurrentHashMap<>();
@@ -863,102 +879,125 @@ public class MainActivity extends Activity {
                 Set<String> badAccs = ConcurrentHashMap.newKeySet();
                 AtomicBoolean speedTested = new AtomicBoolean(false);
 
-                ExecutorService taskPool = Executors.newFixedThreadPool(fPar);
-                List<Future<?>> futures = new ArrayList<>();
-                Semaphore sem = new Semaphore(fPar);
-
-                while (!queueCancelled.get()) {
-                    DownloadEngine.TaskItem next = null;
-                    synchronized (queue) {
-                        for (DownloadEngine.TaskItem t : queue) {
-                            if ("排队中".equals(t.status) || "⏸ 已停止".equals(t.status)) {
-                                t.status = "取直链";
-                                next = t;
-                                break;
-                            }
-                        }
-                    }
-                    if (next == null) break;
-                    final DownloadEngine.TaskItem task = next;
-                    updateQueueRow(task);
-                    sem.acquire();
-                    futures.add(taskPool.submit(() -> {
-                        try {
-                            List<DownloadEngine.Lane> lanes = new ArrayList<>();
-                            for (AccountStore.Account acc : uniqueAccs) {
-                                if (queueCancelled.get()) throw new DownloadEngine.CancelledException();
-                                if (badAccs.contains(acc.id)) continue;
-                                synchronized (accLocks.get(acc.id)) {
-                                    try {
-                                        String ck = accCookies.get(acc.id);
-                                        String stKey = acc.id + ":" + task.pwdId;
-                                        String stoken = stokenCache.get(stKey);
-                                        if (stoken == null) {
-                                            ck = QuarkApi.refreshSession(ck);
-                                            QuarkApi.TokenResult tr = QuarkApi.shareToken(ck, task.pwdId, task.passcode);
-                                            stoken = tr.token; ck = tr.cookie;
-                                            stokenCache.put(stKey, stoken);
-                                        }
-                                        String dKey = acc.id + ":" + task.pwdId + ":" + task.pdirFid;
-                                        Map<String, String> fidMap = dirCache.get(dKey);
-                                        if (fidMap == null) {
-                                            QuarkApi.DetailResult dr = QuarkApi.shareDetail(ck, task.pwdId, stoken, task.pdirFid);
-                                            ck = dr.cookie;
-                                            fidMap = new HashMap<>();
-                                            for (QuarkApi.ShareFile sf : dr.files) fidMap.put(sf.fid, sf.shareFidToken);
-                                            dirCache.put(dKey, fidMap);
-                                        }
-                                        String ftok = fidMap.get(task.fid);
-                                        if (ftok == null) continue;
-                                        QuarkApi.DownloadLink link = QuarkApi.shareDownloadLink(ck, task.pwdId, stoken, task.fid, ftok);
-                                        accCookies.put(acc.id, link.cookie);
-                                        acc.cookie = link.cookie; acc.status = "ok";
-                                        DownloadEngine.Lane lane = new DownloadEngine.Lane();
-                                        lane.name = acc.nickname; lane.url = link.url; lane.cookie = link.cookie;
-                                        lanes.add(lane);
-                                    } catch (Exception e) {
-                                        log("[取链失败] " + acc.nickname + ": " + e.getMessage());
+                // 动态多任务并行消费者池：支持边下边解析新链接、随时追加新任务立刻并行开跑！
+                final int[] activeWorkers = {0};
+                ExecutorService workerPool = Executors.newFixedThreadPool(fPar);
+                List<Future<?>> workerFuts = new ArrayList<>();
+                for (int w = 0; w < fPar; w++) {
+                    workerFuts.add(workerPool.submit(() -> {
+                        while (!queueCancelled.get()) {
+                            DownloadEngine.TaskItem task = null;
+                            boolean doneAll = false;
+                            synchronized (queue) {
+                                for (DownloadEngine.TaskItem t : queue) {
+                                    if ("排队中".equals(t.status) || "⏸ 已停止".equals(t.status)) {
+                                        t.taskCancelled.set(false);
+                                        t.status = "取直链";
+                                        activeWorkers[0]++;
+                                        task = t;
+                                        break;
                                     }
                                 }
+                                if (task == null && activeWorkers[0] == 0) doneAll = true;
                             }
-                            if (lanes.isEmpty()) throw new Exception("无可用账号直链");
-
-                            // 批次首次 1 MiB 测速优选
-                            if (lanes.size() > 1 && task.totalBytes >= 2 * 1024 * 1024 && speedTested.compareAndSet(false, true)) {
-                                log("执行批次 1 MiB 线路测速优选…");
-                                List<DownloadEngine.Lane> kept = new ArrayList<>();
-                                for (DownloadEngine.Lane l : lanes) {
-                                    DownloadEngine.MeasureResult mr = DownloadEngine.measureLane(l, queueCancelled);
-                                    log(String.format(Locale.US, "[测速] %s %.0f KiB/s (HTTP %d)", l.name, mr.speed / 1024.0, mr.code));
-                                    if (mr.code == 206 && mr.size > 0 && mr.speed >= 50 * 1024) kept.add(l);
-                                }
-                                if (!kept.isEmpty() && kept.size() < lanes.size()) {
-                                    Set<String> keepNames = new HashSet<>();
-                                    for (DownloadEngine.Lane k : kept) keepNames.add(k.name);
-                                    for (AccountStore.Account a : uniqueAccs) if (!keepNames.contains(a.nickname)) badAccs.add(a.id);
-                                    lanes = kept;
-                                }
+                            if (doneAll) break;
+                            if (task == null) {
+                                try { Thread.sleep(300); } catch (InterruptedException e) { break; }
+                                continue;
                             }
 
-                            int perFileConn = Math.max(2, (fPer * lanes.size()) / Math.min(fPar, 2));
-                            DownloadEngine.downloadFile(this, task, lanes, perFileConn, fChunk, queueCancelled, new DownloadEngine.TaskCallback() {
-                                @Override public void onLog(String msg) { log(msg); }
-                                @Override public void onTaskUpdate(DownloadEngine.TaskItem item) { updateQueueRow(item); }
-                                @Override public void onLiveBytes(long deltaBytes) { windowBytes.addAndGet(deltaBytes); }
+                            final DownloadEngine.TaskItem curTask = task;
+                            updateQueueRow(curTask);
+                            AtomicBoolean combinedCancel = new AtomicBoolean(false);
+                            Thread cancelBridge = new Thread(() -> {
+                                while (!combinedCancel.get()) {
+                                    if (queueCancelled.get() || curTask.taskCancelled.get()) {
+                                        combinedCancel.set(true);
+                                        break;
+                                    }
+                                    try { Thread.sleep(150); } catch (InterruptedException e) { break; }
+                                }
                             });
-                        } catch (DownloadEngine.CancelledException ce) {
-                            task.status = "⏸ 已停止"; task.speedBps = 0; updateQueueRow(task);
-                        } catch (Exception e) {
-                            task.status = "❌ 失败"; task.errorMsg = e.getMessage(); task.speedBps = 0; updateQueueRow(task);
-                            log("[失败] " + task.displayPath() + " — " + e.getMessage());
-                        } finally {
-                            sem.release();
+                            cancelBridge.start();
+
+                            try {
+                                List<DownloadEngine.Lane> lanes = new ArrayList<>();
+                                for (AccountStore.Account acc : uniqueAccs) {
+                                    if (combinedCancel.get()) throw new DownloadEngine.CancelledException();
+                                    if (badAccs.contains(acc.id)) continue;
+                                    synchronized (accLocks.get(acc.id)) {
+                                        try {
+                                            String ck = accCookies.get(acc.id);
+                                            String stKey = acc.id + ":" + curTask.pwdId;
+                                            String stoken = stokenCache.get(stKey);
+                                            if (stoken == null) {
+                                                ck = QuarkApi.refreshSession(ck);
+                                                QuarkApi.TokenResult tr = QuarkApi.shareToken(ck, curTask.pwdId, curTask.passcode);
+                                                stoken = tr.token; ck = tr.cookie;
+                                                stokenCache.put(stKey, stoken);
+                                            }
+                                            String dKey = acc.id + ":" + curTask.pwdId + ":" + curTask.pdirFid;
+                                            Map<String, String> fidMap = dirCache.get(dKey);
+                                            if (fidMap == null) {
+                                                QuarkApi.DetailResult dr = QuarkApi.shareDetail(ck, curTask.pwdId, stoken, curTask.pdirFid);
+                                                ck = dr.cookie;
+                                                fidMap = new HashMap<>();
+                                                for (QuarkApi.ShareFile sf : dr.files) fidMap.put(sf.fid, sf.shareFidToken);
+                                                dirCache.put(dKey, fidMap);
+                                            }
+                                            String ftok = fidMap.get(curTask.fid);
+                                            if (ftok == null) continue;
+                                            QuarkApi.DownloadLink link = QuarkApi.shareDownloadLink(ck, curTask.pwdId, stoken, curTask.fid, ftok);
+                                            accCookies.put(acc.id, link.cookie);
+                                            acc.cookie = link.cookie; acc.status = "ok";
+                                            DownloadEngine.Lane lane = new DownloadEngine.Lane();
+                                            lane.name = acc.nickname; lane.url = link.url; lane.cookie = link.cookie;
+                                            lanes.add(lane);
+                                        } catch (Exception e) {
+                                            log("[取链失败] " + acc.nickname + ": " + e.getMessage());
+                                        }
+                                    }
+                                }
+                                if (lanes.isEmpty()) throw new Exception("无可用账号直链");
+
+                                if (lanes.size() > 1 && curTask.totalBytes >= 2 * 1024 * 1024 && speedTested.compareAndSet(false, true)) {
+                                    log("执行批次 1 MiB 线路测速优选…");
+                                    List<DownloadEngine.Lane> kept = new ArrayList<>();
+                                    for (DownloadEngine.Lane l : lanes) {
+                                        DownloadEngine.MeasureResult mr = DownloadEngine.measureLane(l, combinedCancel);
+                                        log(String.format(Locale.US, "[测速] %s %.0f KiB/s (HTTP %d)", l.name, mr.speed / 1024.0, mr.code));
+                                        if (mr.code == 206 && mr.size > 0 && mr.speed >= 50 * 1024) kept.add(l);
+                                    }
+                                    if (!kept.isEmpty() && kept.size() < lanes.size()) {
+                                        Set<String> keepNames = new HashSet<>();
+                                        for (DownloadEngine.Lane k : kept) keepNames.add(k.name);
+                                        for (AccountStore.Account a : uniqueAccs) if (!keepNames.contains(a.nickname)) badAccs.add(a.id);
+                                        lanes = kept;
+                                    }
+                                }
+
+                                int perFileConn = Math.max(2, (fPer * lanes.size()) / Math.min(fPar, 2));
+                                DownloadEngine.downloadFile(this, curTask, lanes, perFileConn, fChunk, combinedCancel, new DownloadEngine.TaskCallback() {
+                                    @Override public void onLog(String msg) { log(msg); }
+                                    @Override public void onTaskUpdate(DownloadEngine.TaskItem item) { updateQueueRow(item); }
+                                    @Override public void onLiveBytes(long deltaBytes) { windowBytes.addAndGet(deltaBytes); }
+                                });
+                            } catch (DownloadEngine.CancelledException ce) {
+                                curTask.status = "⏸ 已停止"; curTask.speedBps = 0; updateQueueRow(curTask);
+                            } catch (Exception e) {
+                                curTask.status = "❌ 失败"; curTask.errorMsg = e.getMessage(); curTask.speedBps = 0; updateQueueRow(curTask);
+                                log("[失败] " + curTask.displayPath() + " — " + e.getMessage());
+                            } finally {
+                                combinedCancel.set(true);
+                                cancelBridge.interrupt();
+                                synchronized (queue) { activeWorkers[0]--; }
+                            }
                         }
                     }));
                 }
 
-                for (Future<?> f : futures) { try { f.get(); } catch (Exception ignored) {} }
-                taskPool.shutdownNow();
+                for (Future<?> f : workerFuts) { try { f.get(); } catch (Exception ignored) {} }
+                workerPool.shutdownNow();
                 store.save(accounts);
                 renderAccounts();
             } catch (Exception e) {
